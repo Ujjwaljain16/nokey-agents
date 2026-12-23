@@ -251,6 +251,34 @@ async def test_extend_keeps_a_slow_claim_and_shows_time_left(gw):
     assert (await gw.post(f"/api/bridge/{rid}/extend")).status_code == 409
 
 
+async def test_wrong_tool_arguments_are_sent_back_for_a_fix(gw):
+    pending = await ask(gw)
+    task = await gw.bridge.next_request(0)
+
+    async def answer(args):
+        return await gw.post(f"/api/bridge/{task.id}/answer", json={"tool_calls": [{"name": "road_distance_km", "arguments": args}]})
+
+    r = await answer({"a": "Paris"})
+    assert r.status_code == 422 and "invalid_arguments" in r.text and "'b' is a required property" in r.text
+    r = await answer({"a": "Paris", "b": 7})
+    assert r.status_code == 422 and "road_distance_km.b" in r.text
+    assert (await answer({"a": "Paris", "b": "Berlin"})).status_code == 200  # the claim survived both slips
+    assert (await pending).json()["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_argument_check_never_blames_the_answer_for_a_broken_schema():
+    from companion.bridge import ToolCallIn, argument_problems
+
+    call = [ToolCallIn(name="t", arguments={"x": 1})]
+    for schema in (None, {}, {"type": "nonsense"}, {"$ref": "http://127.0.0.1:9/schema.json"}):
+        assert argument_problems([{"name": "t", "parameters": schema}], call) == []
+    strict = {"type": "object", "properties": {}, "additionalProperties": False}
+    assert "'x' was unexpected" in argument_problems([{"name": "t", "parameters": strict}], call)[0]
+    short = {"type": "object", "properties": {"x": {"type": "string", "maxLength": 300}}}
+    long = [ToolCallIn(name="t", arguments={"x": "w" * 400})]
+    assert argument_problems([{"name": "t", "parameters": short}], long) == ["t.x: breaks maxLength 300"]
+
+
 async def test_answering_after_the_caller_left_says_expired(gw):
     pending = await ask(gw)
     task = await gw.bridge.next_request(0)

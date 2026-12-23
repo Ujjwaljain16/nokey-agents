@@ -25,7 +25,9 @@ from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from jsonschema.validators import validator_for
 from pydantic import BaseModel, Field
+from referencing import Registry
 from sqlalchemy import select, update
 
 from companion.core import Core, NotFound
@@ -401,6 +403,9 @@ class Bridge:
                 raise ValueError(f"tool(s) {unknown} are not offered in this request; offered: {sorted(known)}")
             if not ans.content and not ans.tool_calls:
                 raise ValueError("give content, tool_calls, or both")
+            problems = argument_problems(task.payload.get("tools", []), ans.tool_calls)
+            if problems:
+                raise ValueError("invalid_arguments: nothing was delivered; fix these and answer again: " + "; ".join(problems))
             fut = self.waiters.get(task_id)
             if fut is None or fut.done():
                 task.status, task.resolved_at = "expired", utcnow()
@@ -410,6 +415,24 @@ class Bridge:
             await s.commit()
         fut.set_result(ans)
         return {"request_id": task_id, "delivered": True, "tool_calls": [c.name for c in ans.tool_calls]}
+
+
+def argument_problems(tools: list[dict], calls: list[ToolCallIn], limit: int = 5) -> list[str]:
+    schemas = {t["name"]: t.get("parameters") for t in tools}
+    out: list[str] = []
+    for c in calls:
+        schema = schemas.get(c.name)
+        if not isinstance(schema, dict) or not schema:
+            continue
+        try:
+            # The empty registry keeps a $ref in an agent's schema from triggering a network fetch.
+            errors = list(validator_for(schema)(schema, registry=Registry()).iter_errors(c.arguments))
+        except Exception:  # the agent's own schema is broken; that is not the answer's fault
+            continue
+        # Long messages start with the whole offending value, so name the broken rule instead.
+        out += [f"{c.name}{e.json_path[1:]}: " + (e.message if len(e.message) <= 200 else
+                f"breaks {e.validator} {json.dumps(e.validator_value)[:200]}") for e in errors]
+    return out[:limit]
 
 
 def _age_s(at: datetime) -> float:
