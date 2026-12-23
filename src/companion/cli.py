@@ -1,4 +1,5 @@
 """`nokey run <command>` runs an agent on your Claude Code session, with no API key.
+`nokey replay`, `crashtest`, `show` and `explain` debug what it did.
 `nokey setup [project]` connects a project to the companion server.
 `nokey doctor` finds what is wrong with an install and prints the fix."""
 
@@ -21,7 +22,8 @@ from pathlib import Path
 import httpx
 from pydantic import ValidationError
 
-from companion import process
+from companion import cli_runs, process
+from companion.cli_runs import FAULTS, Api, CliError, crashtest, load, parse_fault, say, step_through
 from companion.config import Settings, get_settings
 
 REPO = Path(__file__).resolve().parents[2]
@@ -229,14 +231,18 @@ def setup(project: Path) -> int:
     return code
 
 
-def agent_env(s: Settings, command: list[str], cwd: Path) -> dict[str, str]:
+def agent_name(command: list[str]) -> str:
+    script = next((a for a in command if Path(a).suffix in (".py", ".js", ".mjs", ".ts")), command[0])
+    return Path(script).stem[:80]
+
+
+def agent_env(s: Settings, command: list[str], cwd: Path, run_id: str | None = None) -> dict[str, str]:
     """The environment that points the OpenAI and Anthropic SDKs, and what builds on them, at the gateway."""
     env = dict(os.environ)
-    base, token = f"http://127.0.0.1:{s.port}", s.gateway_token()
-    script = next((Path(a).stem for a in command if Path(a).suffix in (".py", ".js", ".mjs", ".ts")), Path(command[0]).stem)
+    base, token = f"http://127.0.0.1:{s.port}" + (f"/r/{run_id}" if run_id else ""), s.gateway_token()
     env.update({"OPENAI_BASE_URL": f"{base}/v1", "OPENAI_API_BASE": f"{base}/v1", "OPENAI_API_KEY": token,
                 "ANTHROPIC_BASE_URL": base, "ANTHROPIC_API_KEY": token,
-                "ANTHROPIC_CUSTOM_HEADERS": f"X-Agent-Name: {script}"})
+                "ANTHROPIC_CUSTOM_HEADERS": f"X-Agent-Name: {agent_name(command)}"})
     env.pop("ANTHROPIC_AUTH_TOKEN", None)
     # `uv run --project` puts our own environment first on PATH; the agent must get its project's Python instead.
     ours = Path(sys.prefix).resolve()
@@ -266,30 +272,106 @@ def watch_for_server(s: Settings, done: threading.Event, patience_s: float = 15)
                 return
 
 
-def run(command: list[str], patience_s: float = 15) -> int:
+def ready(s: Settings) -> bool:
+    with contextlib.redirect_stdout(sys.stderr):  # stdout belongs to the agent
+        return process.port_open(s.port) or start(s)
+
+
+def launch(s: Settings, api: Api, command: list[str], cwd: Path, capture: bool = False, **options) -> tuple[str, subprocess.Popen]:
+    """Starts an agent as a recorded run."""
+    run_id = api("POST", "/api/runs", {"agent": agent_name(command), "command": command, "cwd": str(cwd), **options})["id"]
+    env = agent_env(s, command, cwd, run_id)
+    exe = shutil.which(command[0], path=env.get("PATH"))
+    if not exe:
+        raise CliError(f"command not found: {command[0]}")
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "stdin": subprocess.DEVNULL, "text": True, "encoding": "utf-8",
+             "errors": "replace", "start_new_session": sys.platform != "win32"} if capture else {}
+    if capture:
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+    return run_id, subprocess.Popen([exe, *command[1:]], env=env, cwd=cwd, **pipes)
+
+
+def run(command: list[str], patience_s: float = 15, step: bool = False, cwd: Path | None = None, ask=input, **options) -> int:
     if not command:
         print("give the command to run, for example: nokey run python my_agent.py", file=sys.stderr)
         return 2
     s = get_settings()
-    with contextlib.redirect_stdout(sys.stderr):  # stdout belongs to the agent
-        if not process.port_open(s.port) and not start(s):
-            return 1
-    env = agent_env(s, command, Path.cwd().resolve())
-    exe = shutil.which(command[0], path=env.get("PATH"))
-    if not exe:
-        print(f"command not found: {command[0]}", file=sys.stderr)
-        return 127
+    if not ready(s):
+        return 1
+    api = Api(s)
+    try:
+        run_id, child = launch(s, api, command, cwd or Path.cwd().resolve(), hold=step, **options)
+    except CliError as e:
+        print(f"nokey: {e}", file=sys.stderr)
+        return 127 if str(e).startswith("command not found") else 1
     done = threading.Event()
     threading.Thread(target=watch_for_server, args=(s, done, patience_s), daemon=True).start()
-    child = subprocess.Popen([exe, *command[1:]], env=env)
     try:
         while True:
             try:
-                return child.wait()
+                if step:
+                    step_through(api, run_id, child, ask)
+                code = child.wait()
+                break
             except KeyboardInterrupt:  # Ctrl+C reaches the agent too; let it finish its own cleanup
-                continue
+                step = False
     finally:
         done.set()
+    with contextlib.suppress(CliError):
+        result = api("POST", f"/api/runs/{run_id}/finish", {"exit_code": code})
+        if result["steps"]:
+            notes = "".join(f"\nnokey: {f}" for f in result["findings"])
+            say(f"nokey: run {run_id}, {result['steps']} steps ({result['live_steps']} answered live). See it: nokey show{notes}")
+    return code
+
+
+def replay(api: Api, what: str, command: list[str], from_step: int | None, offline: bool, step: bool, faults: list[dict]) -> int:
+    file, cwd = Path(what), None
+    if file.suffix == ".json":
+        # A saved run can come from someone else, so it never says what to execute.
+        if not command:
+            raise CliError(f"add the agent's command: nokey replay {what} -- python my_agent.py")
+        run_id = load(api, file)
+    else:
+        saved = api("GET", f"/api/runs/{what}")
+        run_id, cwd = saved["id"], None if command else Path(saved["cwd"])
+        command = command or saved["command"]
+    return run(command, step=step, cwd=cwd, replay=run_id, replay_until=from_step, offline=offline, faults=faults)
+
+
+def crash(s: Settings, api: Api, command: list[str], timeout_s: float) -> int:
+    if not command:
+        raise CliError("give the command to test, for example: nokey crashtest python my_agent.py")
+    done = threading.Event()
+    threading.Thread(target=watch_for_server, args=(s, done), daemon=True).start()
+    try:
+        return crashtest(api, lambda **o: launch(s, api, command, Path.cwd().resolve(), capture=True, **o), timeout_s)
+    finally:
+        done.set()
+
+
+def on_runs(a: argparse.Namespace, after: list[str]) -> int:
+    command = getattr(a, "command", after)
+    command = command[1:] if command[:1] == ["--"] else command
+    if a.cmd == "run":
+        return run(command, step=a.step, faults=[parse_fault(f) for f in a.fault])
+    s = get_settings()
+    if not ready(s):
+        return 1
+    api = Api(s)
+    if a.cmd == "replay":
+        return replay(api, a.run, command, a.from_step, a.offline, a.step, [parse_fault(f) for f in a.fault])
+    if a.cmd == "crashtest":
+        return crash(s, api, command, a.timeout)
+    if a.cmd == "runs":
+        return cli_runs.runs(api)
+    if a.cmd == "show":
+        return cli_runs.show(api, a.run, a.html)
+    if a.cmd == "save":
+        return cli_runs.save(api, a.run, a.file)
+    if a.cmd == "diff":
+        return cli_runs.diff(api, a.a, a.b)
+    return cli_runs.explain(api, s, a.run, watch_for_server)
 
 
 def main() -> None:
@@ -301,11 +383,39 @@ def main() -> None:
     c = sub.add_parser("setup", help="connect a project folder to companion")
     c.add_argument("project", type=Path, nargs="?", default=Path.cwd())
     r = sub.add_parser("run", help="run an agent on your Claude Code session, with no API key")
-    r.add_argument("command", nargs=argparse.REMAINDER, help="the agent's normal command, e.g. python my_agent.py")
-    a = p.parse_args()
+    e = sub.add_parser("replay", help="run it again with the saved answers, live again from any step")
+    e.add_argument("run", nargs="?", default="last", help="run id or a file from `nokey save` (default: the last run)")
+    e.add_argument("--from", dest="from_step", type=int, metavar="STEP", help="answer live from this step on")
+    e.add_argument("--offline", action="store_true", help="never ask Claude: fail if the agent asks something new")
+    for x in (r, e):
+        x.add_argument("--step", action="store_true", help="see and edit each answer before the agent gets it")
+        x.add_argument("--fault", action="append", default=[], metavar="KIND[@STEP]", help=f"break one answer: {', '.join(FAULTS)}")
+    t = sub.add_parser("crashtest", help="break the agent's model calls in every usual way and see what it survives")
+    t.add_argument("--timeout", type=float, default=300, help="seconds before a run counts as hung (default 300)")
+    for x in (r, t):
+        x.add_argument("command", nargs=argparse.REMAINDER, help="the agent's normal command, e.g. python my_agent.py")
+    sub.add_parser("runs", help="list recent runs")
+    w = sub.add_parser("show", help="show what an agent did, step by step")
+    w.add_argument("--html", type=Path, metavar="FILE", help="write a page to share instead")
+    x = sub.add_parser("explain", help="ask Claude why a run went the way it did")
+    v = sub.add_parser("save", help="save a run to a file, to replay as a test")
+    f = sub.add_parser("diff", help="find the first step where two runs differ")
+    for y in (w, x):
+        y.add_argument("run", nargs="?", default="last", help="run id (default: the last run)")
+    v.add_argument("file", type=Path)
+    v.add_argument("run", nargs="?", default="last", help="run id (default: the last run)")
+    f.add_argument("a")
+    f.add_argument("b", nargs="?", default="last")
+    # What follows -- is the agent's command, for `replay`, whose own arguments are optional.
+    argv = sys.argv[1:]
+    cut = argv.index("--") if argv[:1] == ["replay"] and "--" in argv else len(argv)
+    a = p.parse_args(argv[:cut])
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    if a.cmd == "run":
-        sys.exit(run(a.command[1:] if a.command[:1] == ["--"] else a.command))
+    if a.cmd not in ("doctor", "setup"):
+        try:
+            sys.exit(on_runs(a, argv[cut + 1:]))
+        except CliError as err:
+            sys.exit(f"nokey: {err}")
     sys.exit(doctor(a.project.resolve(), a.restart) if a.cmd == "doctor" else setup(a.project.resolve()))
 
 
