@@ -18,8 +18,8 @@ from typing import Any
 
 import httpx
 
+from companion.compare import HTTP_FAULTS, TOOL_FAULTS, first_change, show_call
 from companion.config import Settings
-from companion.runs import HTTP_FAULTS, TOOL_FAULTS, first_change, show_call
 
 FAULTS = [*HTTP_FAULTS, *TOOL_FAULTS, "empty", "cut-off"]
 EXPLAIN_CHARS = 120_000

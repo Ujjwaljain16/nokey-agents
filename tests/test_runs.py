@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from companion import cli, cli_runs
-from companion.runs import first_change, fingerprint
+from companion.compare import fingerprint, first_change
 from tests.test_mcp_contract import live_gateway  # noqa: F401  (fixture)
 
 # A tool-using agent as people write them. VERSION lets a test change its prompt.

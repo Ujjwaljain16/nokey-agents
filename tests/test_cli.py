@@ -121,6 +121,12 @@ def test_setup_connects_a_project_without_overwriting(tmp_path, monkeypatch, cap
     assert cli.setup(tmp_path) == 1 and (tmp_path / ".mcp.json").read_text() == "{nope"
 
 
+def test_command_starts_without_loading_the_server():
+    code = "import sys, companion.cli; print([m for m in ('anthropic', 'openai', 'fastapi', 'sqlalchemy') if m in sys.modules])"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "[]"
+
+
 def test_helpers_have_no_file_or_shell_access():
     text = (cli.REPO / ".claude/agents/model-responder.md").read_text(encoding="utf-8")
     tools = next(x for x in text.splitlines() if x.startswith("tools:")).removeprefix("tools:").split(",")

@@ -8,9 +8,7 @@ before the agent sees them, or broken on purpose to test how the agent copes.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-import re
 import secrets
 import time
 from collections import Counter
@@ -21,24 +19,12 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, update
 
+from companion.compare import HTTP_FAULTS, TOOL_FAULTS, canonical, clip, fingerprint, first_change, said, show_call
 from companion.core import Core, NotFound
 from companion.models import AgentRun, RunStep, utcnow
 from companion.wire import AnswerIn, DamagedAnswer
 
-HTTP_FAULTS = {
-    "rate-limit": (429, "rate_limit: injected by nokey to test your agent", {"Retry-After": "1"}),
-    "server-error": (500, "server_error: injected by nokey to test your agent", {}),
-    "overloaded": (529, "overloaded: injected by nokey to test your agent", {}),
-}
-TOOL_FAULTS = ("bad-args", "broken-json", "unknown-tool")
 FaultKind = Literal["rate-limit", "server-error", "overloaded", "bad-args", "broken-json", "unknown-tool", "empty", "cut-off"]
-
-# Values that differ on every run without changing what the agent is asking.
-_VOLATILE = [
-    (re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"), "<uuid>"),
-    (re.compile(r"\b[0-9a-f]{32}\b"), "<hex>"),
-    (re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"), "<date>"),
-]
 
 
 class Fault(BaseModel):
@@ -71,74 +57,6 @@ class FinishIn(BaseModel):
     exit_code: int | None = None
 
 
-# comparing requests ---------------------------------------------------------------
-
-def canonical(req: dict) -> dict:
-    """What has to be equal for a saved answer to fit. Tool call ids are random, so only their order counts."""
-    ids: dict[Any, str] = {}
-
-    def short(i: Any) -> str:
-        return ids.setdefault(i, f"call{len(ids) + 1}")
-
-    messages = []
-    for m in req.get("messages") or []:
-        m = dict(m)
-        if m.get("tool_calls"):
-            m["tool_calls"] = [{**c, "id": short(c.get("id"))} for c in m["tool_calls"]]
-        if "tool_call_id" in m:
-            m["tool_call_id"] = short(m["tool_call_id"])
-        messages.append(m)
-    images = req.get("image_hashes") or [hashlib.sha256(i["data"].encode()).hexdigest() for i in req.get("images") or []]
-    return {"system": req.get("system") or "", "messages": messages, "tools": req.get("tools") or [],
-            "tool_choice": req.get("tool_choice"), "response_format": req.get("response_format"), "images": images}
-
-
-def _steady(value: Any) -> str:
-    text = json.dumps(value, sort_keys=True, ensure_ascii=False)
-    for pattern, name in _VOLATILE:
-        text = pattern.sub(name, text)
-    return text
-
-
-def fingerprint(req: dict) -> str:
-    return hashlib.sha256(_steady(canonical(req)).encode()).hexdigest()
-
-
-def first_change(old: dict, new: dict) -> str:
-    """Says in one line where two requests start to differ."""
-    a, b = canonical(old), canonical(new)
-    if _steady(a["system"]) != _steady(b["system"]):
-        return "the system prompt changed"
-    if _steady(a["tools"]) != _steady(b["tools"]):
-        before, after = {t["name"] for t in a["tools"]}, {t["name"] for t in b["tools"]}
-        if before != after:
-            return f"the tools changed: {', '.join([f'+{n}' for n in sorted(after - before)] + [f'-{n}' for n in sorted(before - after)])}"
-        changed = [t["name"] for t, u in zip(a["tools"], b["tools"], strict=False) if _steady(t) != _steady(u)]
-        return f"the definition of tool {', '.join(changed) or '(order)'} changed"
-    for i, (m, n) in enumerate(zip(a["messages"], b["messages"], strict=False), 1):
-        if _steady(m) != _steady(n):
-            return f"message {i} ({n['role']}) changed from {_clip(_said(m))!r} to {_clip(_said(n))!r}"
-    if len(a["messages"]) != len(b["messages"]):
-        return f"it has {len(b['messages'])} messages, the saved one has {len(a['messages'])}"
-    return next((f"{k} changed" for k in ("tool_choice", "response_format", "images") if _steady(a[k]) != _steady(b[k])),
-                "nothing changed")
-
-
-def _said(m: dict) -> str:
-    calls = ", ".join(show_call(c) for c in m.get("tool_calls") or [])
-    return " ".join(x for x in (m.get("content") or "", calls) if x)
-
-
-def show_call(c: dict) -> str:
-    args = c.get("arguments") or {}
-    return f"{c['name']}({', '.join(f'{k}={json.dumps(v, ensure_ascii=False)}' for k, v in args.items())})"
-
-
-def _clip(text: str, n: int = 120) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= n else text[:n - 1] + "…"
-
-
 # what went wrong ------------------------------------------------------------------
 
 def _failed_result(m: dict) -> bool:
@@ -157,18 +75,18 @@ def findings(steps: list[RunStep], exit_code: int | None, finished: bool) -> lis
     out = []
     answered = [s for s in steps if s.response]
     calls = Counter(show_call(c) for s in answered for c in s.response["tool_calls"])
-    out += [f"called {_clip(c)} {n} times with the same arguments; it may be in a loop" for c, n in calls.items() if n >= 3]
+    out += [f"called {clip(c)} {n} times with the same arguments; it may be in a loop" for c, n in calls.items() if n >= 3]
     seen: set[str] = set()
     for s in steps:
         for m in (s.request or {}).get("messages") or []:
             if m["role"] == "tool" and m.get("tool_call_id") not in seen and _failed_result(m):
                 seen.add(m.get("tool_call_id"))
-                out.append(f"a tool failed before step {s.n}: {_clip(m['content'])}")
-    out += [f"step {s.n} got no answer: {_clip(s.error)}" for s in steps if s.error and not s.fault]
+                out.append(f"a tool failed before step {s.n}: {clip(m['content'])}")
+    out += [f"step {s.n} got no answer: {clip(s.error)}" for s in steps if s.error and not s.fault]
     if finished and answered:
         last = answered[-1].response["tool_calls"]
         if last and exit_code:
-            out.append(f"it stopped with exit code {exit_code} right after being told to call {_clip(show_call(last[0]))}")
+            out.append(f"it stopped with exit code {exit_code} right after being told to call {clip(show_call(last[0]))}")
         elif last:
             out.append("it ended while the model still wanted a tool call; a step limit may be too low")
         elif exit_code:
@@ -236,7 +154,7 @@ class Held:
 
     def view(self) -> dict:
         last = next((m for m in reversed(self.step.req["messages"]) if m["role"] != "assistant"), None)
-        return {"step": self.step.n, "agent": self.step.live.agent, "asked": _clip(_said(last), 400) if last else "",
+        return {"step": self.step.n, "agent": self.step.live.agent, "asked": clip(said(last), 400) if last else "",
                 "answer": self.ans.model_dump()}
 
 
