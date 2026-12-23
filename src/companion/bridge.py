@@ -17,12 +17,13 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import math
 import time
 import uuid
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
@@ -42,7 +43,11 @@ def backend_for(model: str | None, default: str) -> str:
     if model and model.startswith(HEADLESS_MODEL):
         return "headless"
     return default
+
+
 MAX_PAYLOAD_CHARS = 200_000
+# Claude Code cuts off or spills large tool results to a file, so bigger requests are read in parts.
+PART_CHARS = 24_000
 
 
 class ToolCallIn(BaseModel):
@@ -215,6 +220,12 @@ class Bridge:
         self.tags: dict[str, str | None] = {}
         self.arrived = asyncio.Event()
 
+    def _announce(self) -> None:
+        # A fresh event per arrival: several waiters share it, and clearing one
+        # event could swallow an arrival another waiter has not seen yet.
+        self.arrived, old = asyncio.Event(), self.arrived
+        old.set()
+
     async def submit(self, normalized: dict, agent: str, tag: str | None = None) -> tuple[str, str, asyncio.Future[AnswerIn]]:
         size = len(json.dumps(normalized))
         if size > MAX_PAYLOAD_CHARS:
@@ -226,7 +237,7 @@ class Bridge:
         await self.core.set_status(ex.id, status="waiting", message="waiting for the Claude session to answer")
         fut: asyncio.Future[AnswerIn] = asyncio.get_running_loop().create_future()
         self.waiters[task.id] = fut
-        self.arrived.set()
+        self._announce()
         return ex.id, task.id, fut
 
     async def wait_result(self, execution_id: str, task_id: str, fut: asyncio.Future[AnswerIn], normalized: dict,
@@ -277,10 +288,16 @@ class Bridge:
         await self.core.set_status(execution_id, status="failed", error=why)
 
     def _claim_fresh(self, t: SessionTask) -> bool:
+        return self._claim_left(t) > 0
+
+    def _claim_left(self, t: SessionTask) -> float:
         if t.status != "claimed" or t.claimed_at is None:
-            return False
-        at = t.claimed_at if t.claimed_at.tzinfo else t.claimed_at.replace(tzinfo=timezone.utc)
-        return (utcnow() - at).total_seconds() < self.claim_ttl_s
+            return 0
+        return max(0, self.claim_ttl_s - _age_s(t.claimed_at))
+
+    def timing(self, t: SessionTask) -> dict:
+        return {"expires_in_s": round(max(0, self.timeout_s - _age_s(t.created_at))),
+                "claim_expires_in_s": round(self._claim_left(t)) if t.status == "claimed" else None}
 
     async def _live_tasks(self) -> list[SessionTask]:
         async with self.core.sessions() as s:
@@ -294,6 +311,7 @@ class Bridge:
         each get a different one. A claim not answered within the TTL is handed out again."""
         deadline = time.monotonic() + wait_s
         while True:
+            arrived = self.arrived
             async with self.core.sessions() as s:
                 tasks = (await s.scalars(select(SessionTask).where(SessionTask.kind == "llm",
                                                                    SessionTask.status.in_(["open", "claimed"]))
@@ -311,28 +329,72 @@ class Bridge:
                             row.status, row.claimed_at, row.claimed_by = "claimed", utcnow(), claimer[:80]
                             await s.commit()
                             return row
-                created = t.created_at if t.created_at.tzinfo else t.created_at.replace(tzinfo=timezone.utc)
                 # A brand-new task may not have its waiter registered yet (submit is
                 # mid-flight); only expire ones that are stale or whose caller gave up.
-                if fut is not None or (utcnow() - created).total_seconds() > 10:
+                if fut is not None or _age_s(t.created_at) > 10:
                     await self._expire(t.id, t.execution_id, "caller disconnected" if fut is not None
                                        else "gateway restarted before it was answered")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            self.arrived.clear()
             try:
-                await asyncio.wait_for(self.arrived.wait(), remaining)
+                await asyncio.wait_for(arrived.wait(), remaining)
             except asyncio.TimeoutError:
                 return None
+
+    async def extend(self, task_id: str) -> SessionTask:
+        """Restarts the claim's clock, for a server that is still working on its answer."""
+        async with self.claim_lock:
+            async with self.core.sessions() as s:
+                task = await s.get(SessionTask, task_id)
+                if task is None or task.kind != "llm":
+                    raise NotFound(f"model request {task_id} not found")
+                fut = self.waiters.get(task_id)
+                if task.status not in ("open", "claimed") or fut is None or fut.done():
+                    raise closed(task)
+                if task.status != "claimed":
+                    raise HTTPException(409, f"model request {task_id} is not claimed; claim it with wait_for_model_request")
+                task.claimed_at = utcnow()
+                await s.commit()
+                return task
+
+    async def stats(self, hours: float) -> dict:
+        since = utcnow() - timedelta(hours=hours)
+        async with self.core.sessions() as s:
+            rows = (await s.execute(
+                select(SessionTask.payload["agent"].as_string(), SessionTask.status, SessionTask.created_at,
+                       SessionTask.resolved_at, SessionTask.response)
+                .where(SessionTask.kind == "llm", SessionTask.created_at >= since))).all()
+        agents: dict[str, dict] = {}
+        waits: list[float] = []
+        expired = 0
+        for agent, status, created, resolved, response in rows:
+            a = agents.setdefault(agent or "agent", {"served": 0, "expired": 0, "tool_calls": {}, "_waits": []})
+            if status == "expired":
+                expired += 1
+                a["expired"] += 1
+            elif status == "resolved" and resolved is not None:
+                took = (resolved - created).total_seconds()
+                waits.append(took)
+                a["served"] += 1
+                a["_waits"].append(took)
+                for c in (response or {}).get("tool_calls", []):
+                    a["tool_calls"][c["name"]] = a["tool_calls"].get(c["name"], 0) + 1
+        for a in agents.values():
+            a.update(_percentiles(a.pop("_waits")))
+        return {"hours": hours, "served_total": len(waits), "expired_total": expired, **_percentiles(waits),
+                "by_agent": dict(sorted(agents.items(), key=lambda kv: -kv[1]["served"]))}
 
     async def answer(self, task_id: str, ans: AnswerIn, actor: str) -> dict:
         async with self.core.sessions() as s:
             task = await s.get(SessionTask, task_id)
             if task is None or task.kind != "llm":
                 raise NotFound(f"model request {task_id} not found")
+            if task.status == "resolved" and task.response == ans.model_dump():
+                return {"request_id": task_id, "delivered": True, "duplicate": True,
+                        "tool_calls": [c.name for c in ans.tool_calls]}
             if task.status not in ("open", "claimed"):
-                raise ValueError(f"model request {task_id} is {task.status}")
+                raise closed(task)
             known = {t["name"] for t in task.payload.get("tools", [])}
             unknown = [c.name for c in ans.tool_calls if c.name not in known]
             if unknown:
@@ -343,11 +405,56 @@ class Bridge:
             if fut is None or fut.done():
                 task.status, task.resolved_at = "expired", utcnow()
                 await s.commit()
-                raise ValueError("the agent stopped waiting for this request")
+                raise closed(task)
             task.status, task.response, task.resolved_by, task.resolved_at = "resolved", ans.model_dump(), actor, utcnow()
             await s.commit()
         fut.set_result(ans)
         return {"request_id": task_id, "delivered": True, "tool_calls": [c.name for c in ans.tool_calls]}
+
+
+def _age_s(at: datetime) -> float:
+    return (utcnow() - (at if at.tzinfo else at.replace(tzinfo=timezone.utc))).total_seconds()
+
+
+def _percentiles(values: list[float]) -> dict:
+    v = sorted(values)
+
+    def pick(q: float) -> float | None:
+        return round(v[max(0, math.ceil(q * len(v)) - 1)], 1) if v else None
+
+    return {"p50_answer_s": pick(0.5), "p95_answer_s": pick(0.95)}
+
+
+def closed(task: SessionTask) -> HTTPException:
+    if task.status == "resolved":
+        return HTTPException(409, f"already_answered: model request {task.id} was answered at "
+                                  f"{task.resolved_at.isoformat() if task.resolved_at else 'an earlier time'}; "
+                                  "that answer was delivered, so drop this one")
+    return HTTPException(410, f"expired: the agent stopped waiting for model request {task.id} (it timed out or "
+                              "hung up), so no answer can be delivered; do not retry")
+
+
+def request_part(task: SessionTask, part: int) -> dict:
+    """One slice of a large request. Joining `text` over all parts gives its JSON."""
+    v = view(task)
+    text = json.dumps({k: v[k] for k in ("system", "messages", "tools", "tool_choice", "max_tokens", "response_format")},
+                      ensure_ascii=False)
+    parts = max(1, math.ceil(len(text) / PART_CHARS))
+    if not 1 <= part <= parts:
+        raise HTTPException(404, f"model request {task.id} has parts 1 to {parts}")
+    return {"request_id": task.id, "part": part, "parts": parts, "size_chars": len(text), "truncated": parts > 1,
+            "text": text[(part - 1) * PART_CHARS:part * PART_CHARS]}
+
+
+def view_in_parts(task: SessionTask) -> dict:
+    first = request_part(task, 1)
+    v = view(task)
+    if first["parts"] == 1:
+        return {**v, "truncated": False, "size_chars": first["size_chars"]}
+    return {**{k: v[k] for k in ("request_id", "agent", "format", "model", "created_at")}, **first,
+            "instructions": f"This request is too large for one result. `text` is part 1 of {first['parts']} of its JSON. "
+                            f"Call read_model_request for parts 2 to {first['parts']} and read all of them before "
+                            "answering. " + v["instructions"]}
 
 
 def view(task: SessionTask) -> dict:
@@ -538,11 +645,34 @@ def make_router(token: str, core_of) -> APIRouter:
                 "headless": {"model": HEADLESS_MODEL, **request.app.state.headless.status()}}
 
     @router.get("/api/bridge/next")
-    async def next_request(request: Request, wait: float = 50, authorization: str = Header(default=""),
-                           x_companion_actor: str = Header(default="api")):
+    async def next_request(request: Request, wait: float = 50, split: bool = False,
+                           authorization: str = Header(default=""), x_companion_actor: str = Header(default="api")):
+        # Splitting is opt-in: an MCP server from before read_model_request could not fetch the rest.
         check(authorization, "")
-        task = await bridge(request).next_request(min(max(wait, 0), 55), x_companion_actor)
-        return {"request": view(task) if task else None}
+        b = bridge(request)
+        task = await b.next_request(min(max(wait, 0), 55), x_companion_actor)
+        if task is None:
+            return {"request": None}
+        return {"request": {**(view_in_parts(task) if split else view(task)), "tag": task.payload.get("tag"), **b.timing(task)}}
+
+    @router.get("/api/bridge/stats")
+    async def stats(request: Request, hours: float = Query(24, gt=0, le=24 * 365), authorization: str = Header(default="")):
+        check(authorization, "")
+        return await bridge(request).stats(hours)
+
+    @router.get("/api/bridge/{task_id}/parts/{part}")
+    async def read_part(task_id: str, part: int, request: Request, authorization: str = Header(default="")):
+        """Reading a part also extends the claim, since it shows the server is still working."""
+        check(authorization, "")
+        b = bridge(request)
+        task = await b.extend(task_id)
+        return {**request_part(task, part), **b.timing(task)}
+
+    @router.post("/api/bridge/{task_id}/extend")
+    async def extend(task_id: str, request: Request, authorization: str = Header(default="")):
+        check(authorization, "")
+        b = bridge(request)
+        return {"request_id": task_id, **b.timing(await b.extend(task_id))}
 
     @router.get("/api/bridge/pending")
     async def pending(request: Request, wait: float = 0, authorization: str = Header(default="")):
@@ -552,19 +682,20 @@ def make_router(token: str, core_of) -> APIRouter:
         b = bridge(request)
         deadline = time.monotonic() + min(max(wait, 0), 55)
         while True:
+            arrived = b.arrived
             live = await b._live_tasks()
             unclaimed = [t for t in live if not b._claim_fresh(t)]
             remaining = deadline - time.monotonic()
             if unclaimed or remaining <= 0:
                 break
-            b.arrived.clear()
             try:
-                await asyncio.wait_for(b.arrived.wait(), min(remaining, 2))
+                await asyncio.wait_for(arrived.wait(), min(remaining, 2))
             except asyncio.TimeoutError:
                 pass
         return {"unclaimed": len(unclaimed), "claimed": len(live) - len(unclaimed),
-                "requests": [{"request_id": t.id, "agent": t.payload.get("agent"), "claimed": b._claim_fresh(t),
-                              "messages": len(t.payload.get("messages", [])), "created_at": t.created_at.isoformat()}
+                "requests": [{"request_id": t.id, "agent": t.payload.get("agent"), "tag": t.payload.get("tag"),
+                              "claimed": b._claim_fresh(t), "messages": len(t.payload.get("messages", [])),
+                              "created_at": t.created_at.isoformat(), **b.timing(t)}
                              for t in live]}
 
     @router.post("/api/bridge/{task_id}/answer")

@@ -118,7 +118,9 @@ async def test_bridge_rejects_bad_answers_and_wrong_key(live_gateway):  # noqa: 
         assert r.status_code == 422 and "not offered" in r.text
         assert (await c.post(f"/api/bridge/{rid}/answer", json={})).status_code == 422
         assert (await c.post(f"/api/bridge/{rid}/answer", json={"content": "hello"})).status_code == 200
-        assert (await c.post(f"/api/bridge/{rid}/answer", json={"content": "again"})).status_code == 422
+        assert (await c.post(f"/api/bridge/{rid}/answer", json={"content": "hello"})).json()["duplicate"] is True  # safe retry
+        again = await c.post(f"/api/bridge/{rid}/answer", json={"content": "again"})
+        assert again.status_code == 409 and "already_answered" in again.text
         resp = (await pending).json()
         assert resp["choices"][0]["message"]["content"] == "hello" and resp["choices"][0]["finish_reason"] == "stop"
         usage = (await c.get("/api/usage")).json()
@@ -185,3 +187,118 @@ async def test_timed_out_request_is_expired(live_gateway):  # noqa: F811
     async with httpx.AsyncClient(base_url=base, headers={"Authorization": f"Bearer {token}"}, timeout=30) as c:
         await asyncio.sleep(3)  # disconnects are checked once a second
         assert (await c.get("/api/bridge/next", params={"wait": 0})).json()["request"] is None
+
+
+async def ask(gw, text="hi", **headers):
+    task = asyncio.create_task(gw.post("/v1/chat/completions", headers=headers, json={
+        "model": "claude-session", "tools": trip_agent.TOOLS, "messages": [{"role": "user", "content": text}]}))
+    for _ in range(100):
+        if (await gw.get("/api/bridge/pending")).json()["requests"]:
+            return task
+        await asyncio.sleep(0.05)
+    raise AssertionError("request never reached the queue")
+
+
+async def test_large_request_is_read_in_parts(gw):
+    from companion.bridge import PART_CHARS
+
+    text = "start " + 'é"x' * 20_000 + " end"
+    pending = await ask(gw, text)
+    req = (await gw.get("/api/bridge/next", params={"wait": 0, "split": True})).json()["request"]
+    assert req["truncated"] and req["parts"] > 2 and "messages" not in req
+    whole = req["text"]
+    for n in range(2, req["parts"] + 1):
+        whole += (await gw.get(f"/api/bridge/{req['request_id']}/parts/{n}")).json()["text"]
+    assert len(whole) == req["size_chars"]
+    assert json.loads(whole)["messages"][0]["content"] == text and json.loads(whole)["tools"]
+    assert (await gw.get(f"/api/bridge/{req['request_id']}/parts/{req['parts'] + 1}")).status_code == 404
+    await gw.post(f"/api/bridge/{req['request_id']}/answer", json={"content": "ok"})
+    assert (await pending).status_code == 200
+
+
+async def test_small_request_and_unsplit_clients_get_the_whole_request(gw):
+    pending = await ask(gw, "x" * 60_000)
+    old = (await gw.get("/api/bridge/next", params={"wait": 0})).json()["request"]  # client without split support
+    assert len(old["messages"][0]["content"]) == 60_000
+    await gw.post(f"/api/bridge/{old['request_id']}/answer", json={"content": "ok"})
+    await pending
+    pending = await ask(gw, "short")
+    small = (await gw.get("/api/bridge/next", params={"wait": 0, "split": True})).json()["request"]
+    assert small["truncated"] is False and small["messages"][0]["content"] == "short"
+    await gw.post(f"/api/bridge/{small['request_id']}/answer", json={"content": "ok"})
+    await pending
+
+
+async def test_extend_keeps_a_slow_claim_and_shows_time_left(gw):
+    from datetime import timedelta
+
+    from companion.models import SessionTask, utcnow
+
+    pending = await ask(gw, **{"X-Companion-Tag": "incident-7"})
+    row = (await gw.get("/api/bridge/pending")).json()["requests"][0]
+    assert row["tag"] == "incident-7" and row["expires_in_s"] > 800 and row["claim_expires_in_s"] is None
+    rid = row["request_id"]
+    assert (await gw.post(f"/api/bridge/{rid}/extend")).status_code == 409  # nobody claimed it yet
+    ttl = gw.core.settings.bridge_claim_ttl_s
+    await gw.bridge.next_request(0, "slow")
+    async with gw.core.sessions() as s:
+        (await s.get(SessionTask, rid)).claimed_at = utcnow() - timedelta(seconds=ttl - 5)
+        await s.commit()
+    assert (await gw.get("/api/bridge/pending")).json()["requests"][0]["claim_expires_in_s"] <= 5
+    assert (await gw.post(f"/api/bridge/{rid}/extend")).json()["claim_expires_in_s"] > ttl - 5
+    await gw.post(f"/api/bridge/{rid}/answer", json={"content": "ok"})
+    await pending
+    assert (await gw.post(f"/api/bridge/{rid}/extend")).status_code == 409
+
+
+async def test_answering_after_the_caller_left_says_expired(gw):
+    pending = await ask(gw)
+    task = await gw.bridge.next_request(0)
+    gw.bridge.waiters[task.id].cancel()
+    r = await gw.post(f"/api/bridge/{task.id}/answer", json={"content": "late"})
+    assert r.status_code == 410 and "expired" in r.text
+    assert (await pending).status_code == 499
+
+
+async def test_stats_count_served_requests_per_agent(gw):
+    for agent, body in (("lead", {"tool_calls": [{"name": "calculate", "arguments": {"expression": "1"}}]}), ("lead", {"content": "x"}),
+                        ("scout", {"content": "y"})):
+        pending = await ask(gw, **{"X-Agent-Name": agent})
+        task = await gw.bridge.next_request(0)
+        await gw.post(f"/api/bridge/{task.id}/answer", json=body)
+        await pending
+    st = (await gw.get("/api/bridge/stats")).json()
+    assert st["served_total"] == 3 and st["expired_total"] == 0 and st["p95_answer_s"] >= st["p50_answer_s"] >= 0
+    assert st["by_agent"]["lead"]["served"] == 2 and st["by_agent"]["lead"]["tool_calls"] == {"calculate": 1}
+
+
+async def test_arrival_wakes_every_waiter(gw):
+    waiters = [asyncio.create_task(gw.get("/api/bridge/pending", params={"wait": 20})) for _ in range(3)]
+    await asyncio.sleep(0.2)
+    pending = await ask(gw)
+    done = await asyncio.wait_for(asyncio.gather(*waiters), 5)
+    assert all(r.json()["unclaimed"] == 1 for r in done)
+    task = await gw.bridge.next_request(0)
+    await gw.post(f"/api/bridge/{task.id}/answer", json={"content": "ok"})
+    await pending
+
+
+async def test_bridge_wait_exits_on_arrival_idle_and_missing_gateway(live_gateway):  # noqa: F811
+    from companion.bridge_wait import wait
+
+    base, token = f"http://127.0.0.1:{live_gateway.port}", live_gateway.gateway_token()
+    head = {"Authorization": f"Bearer {token}"}
+    with httpx.Client(base_url=base, headers=head, timeout=60) as sync:
+        assert (await asyncio.to_thread(wait, sync, 0.5))[0] == 3
+        waiting = asyncio.create_task(asyncio.to_thread(wait, sync, 30))
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        async with httpx.AsyncClient(base_url=base, headers=head, timeout=30) as c:
+            call = asyncio.create_task(c.post("/v1/chat/completions", json={
+                "model": "claude-session", "messages": [{"role": "user", "content": "x"}]}))
+            assert await asyncio.wait_for(waiting, 10) == (0, {"unclaimed": 1, "claimed": 0})
+            req = (await c.get("/api/bridge/next", params={"wait": 0})).json()["request"]
+            await c.post(f"/api/bridge/{req['request_id']}/answer", json={"content": "ok"})
+            assert (await call).status_code == 200
+    with httpx.Client(base_url="http://127.0.0.1:9", timeout=1) as dead:
+        assert (await asyncio.to_thread(wait, dead, 30, 0))[0] == 2
