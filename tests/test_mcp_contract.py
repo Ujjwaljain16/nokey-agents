@@ -25,7 +25,7 @@ EXPECTED_TOOLS = {
     "retrieve_evaluation_report", "inspect_system_health", "search_experiments", "create_experiment",
     "inspect_usage", "list_datasets", "cancel_execution", "list_session_tasks", "submit_session_task",
     "wait_for_model_request", "read_model_request", "extend_model_request", "watch_model_requests",
-    "answer_model_request", "bridge_stats",
+    "answer_model_request", "bridge_stats", "view_request_image", "list_agent_runs", "inspect_agent_run",
 }
 
 

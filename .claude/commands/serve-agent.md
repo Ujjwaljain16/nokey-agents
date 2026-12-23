@@ -14,7 +14,9 @@ Loop:
 2. If a request came back, answer it with `answer_model_request` exactly as that agent's model would:
    follow its `system` prompt, use only tools listed in `tools` with schema-valid arguments, honour
    `response_format` and `tool_choice`. No commentary for the user inside the answer. If `truncated` is
-   true, first read every other part with `read_model_request`. Then go back to step 1.
+   true, first read every other part with `read_model_request`. If `images` is set, look at each with
+   `view_request_image` first. If the answer is refused with `invalid_arguments` or `invalid_json`, fix what
+   the error names and answer again. Then go back to step 1.
 3. If none came back, run this from the repository root as a background command and end your turn. Idle
    minutes: $ARGUMENTS (default 5 if no number was given).
 

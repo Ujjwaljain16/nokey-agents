@@ -124,7 +124,8 @@ def test_setup_connects_a_project_without_overwriting(tmp_path, monkeypatch, cap
 def test_helpers_have_no_file_or_shell_access():
     text = (cli.REPO / ".claude/agents/model-responder.md").read_text(encoding="utf-8")
     tools = next(x for x in text.splitlines() if x.startswith("tools:")).removeprefix("tools:").split(",")
-    assert tools and all(t.strip().startswith("mcp__companion__") and t.strip().endswith("_model_request") for t in tools)
+    allowed = {"wait_for_model_request", "read_model_request", "extend_model_request", "view_request_image", "answer_model_request"}
+    assert {t.strip().removeprefix("mcp__companion__") for t in tools} == allowed
 
 
 # What people already have: no base URL, no key, their usual model id.
