@@ -45,6 +45,13 @@ class Settings(BaseSettings):
     bridge_timeout_s: float = Field(default=900, gt=0)
     # A claimed request goes back to the queue if its claimer hasn't answered by then.
     bridge_claim_ttl_s: float = Field(default=180, gt=0)
+    # Serving uses the person's own Claude plan, so a runaway agent must hit a wall. 0 turns a limit off.
+    bridge_daily_limit: int = Field(default=1000, ge=0)
+    bridge_per_minute_limit: int = Field(default=30, ge=0)
+    # Claimed requests at once, whatever number of helpers a chat starts.
+    bridge_max_helpers: int = Field(default=8, ge=1, le=64)
+    # Days to keep the text of answered bridge requests: unset keeps it, 0 removes it as soon as they finish.
+    bridge_retention_days: float | None = Field(default=None, ge=0)
     # Which backend answers model ids that aren't claude-session / claude-headless*.
     bridge_default_backend: str = Field(default="session", pattern="^(session|headless)$")
 

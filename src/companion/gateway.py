@@ -105,11 +105,14 @@ def create_app(settings: Settings | None = None, registry: ProviderRegistry | No
             app.state.core = core
             app.state.bridge = bridge.Bridge(core, settings.bridge_timeout_s, settings.bridge_claim_ttl_s)
             app.state.headless = headless.HeadlessBackend(settings)
-            flusher = asyncio.create_task(span_flush_loop(sessions))
+            background = [asyncio.create_task(span_flush_loop(sessions))]
+            if settings.bridge_retention_days is not None:
+                background.append(asyncio.create_task(app.state.bridge.scrub_loop()))
             try:
                 yield
             finally:
-                flusher.cancel()
+                for t in background:
+                    t.cancel()
                 for t in list(core.tasks.values()):
                     t.cancel()
                 await asyncio.gather(*core.tasks.values(), return_exceptions=True)
@@ -446,10 +449,10 @@ def create_app(settings: Settings | None = None, registry: ProviderRegistry | No
         models_ = [{"provider": p, "model": m, "calls": c, "input_tokens": int(i or 0), "output_tokens": int(o or 0),
                     "cost_usd": round(cost, 6) if cost is not None else None, "avg_latency_ms": round(lat or 0, 1),
                     "errors": int(err or 0)} for p, m, c, i, o, cost, lat, err in rows]
-        return {"days": days, "by_model": models_, "by_day": dict(sorted(by_day.items())),
+        return {"days": days, "bridge": await request.app.state.bridge.meter(), "by_model": models_, "by_day": dict(sorted(by_day.items())),
                 "totals": {"calls": sum(m["calls"] for m in models_), "errors": sum(m["errors"] for m in models_),
                            "cost_usd": round(sum(m["cost_usd"] or 0 for m in models_), 6)},
-                "note": "Counts only calls the gateway made with its own provider keys. Claude Desktop subscription usage is not visible here."}
+                "note": "Counts only calls the gateway made with its own provider keys. Your Claude plan's own usage is not visible here."}
 
     @app.get("/api/audit")
     async def audit(request: Request, limit: int = Query(100, le=500), actor: str = Actor):

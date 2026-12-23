@@ -5,6 +5,7 @@ import { gw } from "@/lib/gateway";
 type Usage = {
   days: number;
   note: string;
+  bridge?: { today: number; daily_limit: number; last_minute: number; per_minute_limit: number };
   totals: { calls: number; errors: number; cost_usd: number };
   by_model: { provider: string; model: string; calls: number; input_tokens: number; output_tokens: number; cost_usd: number | null; avg_latency_ms: number; errors: number }[];
   by_day: Record<string, { calls: number; cost_usd: number; tokens: number }>;
@@ -24,7 +25,10 @@ export default async function UsagePage({ searchParams }: { searchParams: Promis
         const peak = Math.max(1, ...daysData.map(([, d]) => d.calls));
         return (
           <>
-            <div className="grid grid-cols-3 gap-4">
+            <div className="grid grid-cols-4 gap-4">
+              <Stat label="Bridge requests today" value={u.bridge ? `${u.bridge.today}${u.bridge.daily_limit ? ` / ${u.bridge.daily_limit}` : ""}` : "–"}
+                sub={u.bridge ? `${u.bridge.last_minute} in the last minute` : undefined}
+                tone={u.bridge?.daily_limit && u.bridge.today >= u.bridge.daily_limit ? "bad" : undefined} />
               <Stat label="Model calls" value={u.totals.calls} />
               <Stat label="Error rate" value={u.totals.calls ? fmtPct(u.totals.errors / u.totals.calls) : "–"} sub={`${u.totals.errors} errors`} tone={u.totals.errors ? "bad" : undefined} />
               <Stat label="Known cost" value={fmtUsd(u.totals.cost_usd)} sub="models without a price entry count as unknown" />

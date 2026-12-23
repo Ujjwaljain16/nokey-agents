@@ -17,9 +17,11 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import math
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -28,11 +30,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema.validators import validator_for
 from pydantic import BaseModel, Field
 from referencing import Registry
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from companion.core import Core, NotFound
 from companion.headless import HeadlessBackend, HeadlessError
-from companion.models import SessionTask, utcnow
+from companion.models import Execution, SessionTask, utcnow
 from companion.telemetry import tracer
 
 BRIDGE_MODEL = "claude-session"
@@ -228,6 +230,88 @@ class Bridge:
         self.waiters: dict[str, asyncio.Future[AnswerIn]] = {}
         self.tags: dict[str, str | None] = {}
         self.arrived = asyncio.Event()
+        self.recent: deque[float] = deque()
+        self.day: tuple[str, int] | None = None
+        self.day_lock = asyncio.Lock()
+
+    async def used_today(self) -> int:
+        """Requests since local midnight, counted from the database once so a restart doesn't reset it."""
+        async with self.day_lock:
+            midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+            key = midnight.date().isoformat()
+            if self.day is None or self.day[0] != key:
+                async with self.core.sessions() as s:
+                    n = await s.scalar(select(func.count()).select_from(Execution).where(
+                        Execution.kind == "model_request", Execution.created_at >= midnight.astimezone(timezone.utc)))
+                self.day = (key, n or 0)
+            return self.day[1]
+
+    def _last_minute(self) -> int:
+        while self.recent and self.recent[0] < time.monotonic() - 60:
+            self.recent.popleft()
+        return len(self.recent)
+
+    async def meter(self) -> dict:
+        s = self.core.settings
+        return {"today": await self.used_today(), "daily_limit": s.bridge_daily_limit,
+                "last_minute": self._last_minute(), "per_minute_limit": s.bridge_per_minute_limit,
+                "max_helpers": s.bridge_max_helpers}
+
+    async def admit(self) -> None:
+        """Counts one request, or refuses it with 429 when a limit is reached."""
+        s = self.core.settings
+        today = await self.used_today()
+        if s.bridge_daily_limit and today >= s.bridge_daily_limit:
+            raise HTTPException(429, f"daily_limit: {today} of {s.bridge_daily_limit} bridge requests used today; resets at local "
+                                     "midnight, or raise COMPANION_BRIDGE_DAILY_LIMIT", headers={"Retry-After": "3600"})
+        if s.bridge_per_minute_limit and self._last_minute() >= s.bridge_per_minute_limit:
+            retry = max(1, math.ceil(60 - (time.monotonic() - self.recent[0])))
+            raise HTTPException(429, f"rate_limit: over {s.bridge_per_minute_limit} bridge requests in a minute; is the agent in a "
+                                     "loop? Change COMPANION_BRIDGE_PER_MINUTE_LIMIT if this is expected",
+                                headers={"Retry-After": str(retry)})
+        self.recent.append(time.monotonic())
+        assert self.day is not None
+        self.day = (self.day[0], self.day[1] + 1)
+
+    def _live(self, t: SessionTask) -> bool:
+        return t.id in self.waiters and not self.waiters[t.id].done()
+
+    def free_slots(self, tasks: list[SessionTask]) -> int:
+        busy = sum(self._live(t) and self._claim_fresh(t) for t in tasks)
+        return max(0, self.core.settings.bridge_max_helpers - busy)
+
+    async def scrub(self, task_id: str | None = None) -> int:
+        """Removes the text of finished requests that are past the retention period. Keeps what the stats need."""
+        days = self.core.settings.bridge_retention_days
+        if days is None:
+            return 0
+        done = 0
+        q = (select(SessionTask).where(SessionTask.kind == "llm", SessionTask.status.in_(["resolved", "expired"]),
+                                       SessionTask.resolved_at <= utcnow() - timedelta(days=days),
+                                       SessionTask.payload["scrubbed"].as_boolean().is_(None)).limit(200))
+        if task_id:
+            q = q.where(SessionTask.id == task_id)
+        while True:
+            async with self.core.sessions() as s:
+                rows = (await s.scalars(q)).all()
+                for t in rows:
+                    t.payload = {**{k: t.payload.get(k) for k in ("source", "agent", "tag", "format", "model")},
+                                 "messages": [], "tools": [], "scrubbed": True}
+                    if t.response:
+                        t.response = {"content": "", "tool_calls": [{"name": c["name"], "arguments": {}}
+                                                                    for c in t.response.get("tool_calls", [])]}
+                await s.commit()
+            done += len(rows)
+            if len(rows) < 200:
+                return done
+
+    async def scrub_loop(self) -> None:
+        while True:
+            try:
+                await self.scrub()
+            except Exception:
+                logging.getLogger(__name__).exception("failed to remove old request text")
+            await asyncio.sleep(60)
 
     def _announce(self) -> None:
         # A fresh event per arrival: several waiters share it, and clearing one
@@ -287,6 +371,7 @@ class Bridge:
         await self.core.set_status(execution_id, status="succeeded", progress=1.0, message="answered",
                                    result={"tool_calls": [c.name for c in ans.tool_calls], "chars": len(ans.content),
                                            "tokens_estimated": True})
+        await self.scrub(task_id)
         return ans, usage
 
     async def _expire(self, task_id: str, execution_id: str, why: str) -> None:
@@ -295,6 +380,7 @@ class Bridge:
                             .values(status="expired", resolved_at=utcnow()))
             await s.commit()
         await self.core.set_status(execution_id, status="failed", error=why)
+        await self.scrub(task_id)
 
     def _claim_fresh(self, t: SessionTask) -> bool:
         return self._claim_left(t) > 0
@@ -313,7 +399,7 @@ class Bridge:
             tasks = (await s.scalars(select(SessionTask).where(SessionTask.kind == "llm",
                                                                SessionTask.status.in_(["open", "claimed"]))
                                      .order_by(SessionTask.created_at))).all()
-        return [t for t in tasks if t.id in self.waiters and not self.waiters[t.id].done()]
+        return [t for t in tasks if self._live(t)]
 
     async def next_request(self, wait_s: float, claimer: str = "session") -> SessionTask | None:
         """Hands out the oldest unclaimed request and claims it, so parallel servers
@@ -325,12 +411,16 @@ class Bridge:
                 tasks = (await s.scalars(select(SessionTask).where(SessionTask.kind == "llm",
                                                                    SessionTask.status.in_(["open", "claimed"]))
                                          .order_by(SessionTask.created_at))).all()
+            full = self.free_slots(list(tasks)) == 0
             for t in tasks:
                 fut = self.waiters.get(t.id)
                 if fut is not None and not fut.done():
-                    if self._claim_fresh(t):
+                    if full or self._claim_fresh(t):
                         continue
                     async with self.claim_lock:
+                        if self.free_slots(await self._live_tasks()) == 0:
+                            full = True
+                            continue
                         async with self.core.sessions() as s:
                             row = await s.get(SessionTask, t.id)
                             if row is None or row.status not in ("open", "claimed") or self._claim_fresh(row):
@@ -347,9 +437,10 @@ class Bridge:
             if remaining <= 0:
                 return None
             try:
-                await asyncio.wait_for(arrived.wait(), remaining)
+                # Nothing signals a freed slot or a lapsed claim, so look again now and then.
+                await asyncio.wait_for(arrived.wait(), min(remaining, 2))
             except asyncio.TimeoutError:
-                return None
+                pass
 
     async def extend(self, task_id: str) -> SessionTask:
         """Restarts the claim's clock, for a server that is still working on its answer."""
@@ -536,6 +627,7 @@ def make_router(token: str, core_of) -> APIRouter:
         normalized = normalize_openai(body) if fmt == "openai" else normalize_anthropic(body)
         b = bridge(request)
         build = openai_response if fmt == "openai" else anthropic_response
+        await b.admit()
         if backend_for(normalized.get("model"), core.settings.bridge_default_backend) == "headless":
             return await handle_headless(request, core, normalized, build, fmt, agent, tag, bool(body.get("stream")))
         ex_id, task_id, fut = await b.submit(normalized, agent, tag)
@@ -734,14 +826,15 @@ def make_router(token: str, core_of) -> APIRouter:
             arrived = b.arrived
             live = await b._live_tasks()
             unclaimed = [t for t in live if not b._claim_fresh(t)]
+            free = b.free_slots(live)
             remaining = deadline - time.monotonic()
-            if unclaimed or remaining <= 0:
+            if (unclaimed and free) or remaining <= 0:
                 break
             try:
                 await asyncio.wait_for(arrived.wait(), min(remaining, 2))
             except asyncio.TimeoutError:
                 pass
-        return {"unclaimed": len(unclaimed), "claimed": len(live) - len(unclaimed),
+        return {"unclaimed": len(unclaimed), "claimed": len(live) - len(unclaimed), "free_slots": free, "usage": await b.meter(),
                 "requests": [{"request_id": t.id, "agent": t.payload.get("agent"), "tag": t.payload.get("tag"),
                               "claimed": b._claim_fresh(t), "messages": len(t.payload.get("messages", [])),
                               "created_at": t.created_at.isoformat(), **b.timing(t)}

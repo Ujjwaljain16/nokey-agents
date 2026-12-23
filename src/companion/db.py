@@ -25,6 +25,8 @@ def make_engine(settings: Settings) -> AsyncEngine:
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA foreign_keys=ON")
             cur.execute("PRAGMA journal_mode=WAL")
+            # Overwrite removed prompts instead of leaving them readable in free pages.
+            cur.execute("PRAGMA secure_delete=ON")
             cur.close()
 
     return engine
