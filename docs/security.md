@@ -83,6 +83,9 @@ tools that Claude has.
 | Where | What | Kept |
 |---|---|---|
 | `companion.db` | Full text of each `claude-session` request and answer | Until you delete it, unless you set `COMPANION_BRIDGE_RETENTION_DAYS` |
+| `companion.db` | Prompts, tool results and answers of every `nokey run`, whichever model answered | The same setting |
+| `companion.db` | The command, folder, counts and timings of every `nokey run` | Until you delete it |
+| Files you made with `nokey save` or `nokey show --html` | The full text of that run | Until you delete them |
 | `companion.db` | Counts, timings, agent names, tags, tool names, token estimates | Until you delete it |
 | `companion.db`, `agent_runs/`, `reports/` | Evaluation inputs, outputs and trajectories | Until you delete them |
 | `~/.claude/projects/` | Claude Code's own transcripts of the chats and helpers that answered, including the request text | Set by Claude Code, not by this project |
@@ -93,7 +96,7 @@ tools that Claude has.
   and in any backup you made.
 - The setting doesn't touch evaluation data or Claude Code's transcripts. For those transcripts, see
   `cleanupPeriodDays` in Claude Code's settings.
-- `claude-headless` requests are never stored in the database, and the CLI is told not to save a session.
+- `claude-headless` requests are stored only as part of a `nokey run`, and the CLI is told not to save a session.
 
 ## Secrets
 

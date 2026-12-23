@@ -85,15 +85,17 @@ uv run python examples/agents/anthropic_sdk_agent.py
 | Text replies | yes |
 | Tool calling, including several calls in one reply | yes; the gateway rejects tool names the request didn't offer and arguments that don't match the tool's schema |
 | Tool results / multi-turn history | yes; normalized for Claude as `role: tool` messages |
-| Streaming (`stream: true`) | yes, as valid SSE in both formats, but the whole answer arrives at once when Claude replies |
-| `tool_choice` | enforced in both formats: `none`, `required`/`any`, and one named tool |
-| Structured output (`response_format`) | passed to Claude, who follows it; **not validated** by the gateway |
-| Images, documents, audio | **not supported**: replaced with a mark such as `[image omitted]`, so the model knows something is missing |
+| Streaming (`stream: true`) | yes, as valid SSE in every format. From a chat, the whole answer arrives at once. `claude-headless` sends plain text as it's written; with tools or a JSON format it waits, to check the answer first |
+| `tool_choice` | enforced in every format: `none`, `required`/`any`, and one named tool |
+| Structured output (`response_format`) | checked: an answer that isn't valid JSON, or doesn't match the schema, goes back to Claude with the reason |
+| Images | PNG, JPEG, GIF and WebP sent inline as base64, up to 10 of 5 MB each. Web links aren't fetched, and Claude is told so. Not with `claude-headless` |
+| Documents, audio | **not supported**: replaced with a mark, so the model knows something is missing |
 | `max_tokens`, `temperature`, `stop` | `max_tokens` is shown to Claude but not enforced; the others are ignored |
 | Thinking blocks in the history | dropped |
 | Token usage | returned, but **estimated** (characters / 4); no cache fields |
 | Cost | recorded as $0 (runs on your Claude plan) |
-| OpenAI Responses API, embeddings, prompt caching, `count_tokens`, batches | not supported; the first two return a 404 that says what to use |
+| OpenAI Responses API | yes, with function tools, structured output, streaming and `previous_response_id` (the last 200 responses, until the gateway restarts). Hosted tools such as `web_search`, `background` and `conversation` get an error |
+| Embeddings, prompt caching, `count_tokens`, batches | not supported |
 
 ## Limits
 

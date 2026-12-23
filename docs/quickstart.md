@@ -99,7 +99,7 @@ nokey doctor
 | You see | Do this |
 |---|---|
 | The agent still asks for a key, or calls the real API | Its code sets its own URL or key. Change them as in step 4 |
-| `404 ... Responses API isn't supported` | Switch the agent to Chat Completions. In the OpenAI Agents SDK: `set_default_openai_api("chat_completions")` |
+| `404 ... Responses API isn't supported` | The gateway is an older version: `nokey doctor --restart` |
 | The agent hangs | No chat is serving. Type `/serve-agent` in the Code session |
 | `401` | The API key must be the contents of `~/.claude-companion/gateway.token` |
 | `429 daily_limit` or `rate_limit` | A [usage limit](configuration.md#usage-limits) was reached. Check that the agent isn't looping |
