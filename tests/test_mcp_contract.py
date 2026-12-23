@@ -1,6 +1,7 @@
 """MCP contract tests: spawn the real stdio server as a subprocess (the way
 the Code tab does) against a real gateway on a local port."""
 
+import asyncio
 import json
 import os
 import socket
@@ -23,6 +24,8 @@ EXPECTED_TOOLS = {
     "compare_model_results", "execute_agent_workflow", "inspect_agent_trace", "get_execution_status",
     "retrieve_evaluation_report", "inspect_system_health", "search_experiments", "create_experiment",
     "inspect_usage", "list_datasets", "cancel_execution", "list_session_tasks", "submit_session_task",
+    "wait_for_model_request", "read_model_request", "extend_model_request", "watch_model_requests",
+    "answer_model_request", "bridge_stats",
 }
 
 
@@ -117,3 +120,21 @@ async def test_gateway_down_gives_clear_error(settings):
     async with Client(stdio_params(settings), read_timeout_seconds=30) as client:
         r = await client.call_tool("inspect_system_health", {})
         assert r.is_error and "gateway not reachable" in r.content[0].text
+
+
+async def test_large_bridge_request_through_mcp_tools(live_gateway):
+    text = "reading " * 9_000
+    head = {"Authorization": f"Bearer {live_gateway.gateway_token()}"}
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{live_gateway.port}", headers=head, timeout=60) as agent:
+        call = asyncio.create_task(agent.post("/v1/messages", json={
+            "model": "claude-session", "max_tokens": 50, "messages": [{"role": "user", "content": text}]}))
+        async with Client(stdio_params(live_gateway)) as client:
+            req = data(await client.call_tool("wait_for_model_request", {"wait_seconds": 20}))["request"]
+            assert req["truncated"] and len(json.dumps(req)) < 30_000
+            rest = [data(await client.call_tool("read_model_request", {"request_id": req["request_id"], "part": n}))["text"]
+                    for n in range(2, req["parts"] + 1)]
+            assert text in req["text"] + "".join(rest)
+            assert data(await client.call_tool("extend_model_request", {"request_id": req["request_id"]}))["claim_expires_in_s"] > 0
+            data(await client.call_tool("answer_model_request", {"request_id": req["request_id"], "content": "read it all"}))
+            assert (await call).json()["content"][0]["text"] == "read it all"
+            assert data(await client.call_tool("bridge_stats", {}))["served_total"] == 1

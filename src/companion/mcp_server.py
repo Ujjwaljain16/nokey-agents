@@ -425,18 +425,49 @@ async def wait_for_model_request(
     """Session model bridge: claim the next model call from an agent pointed at the gateway's
     /v1/chat/completions or /v1/messages endpoint (model claude-session). You then act as that agent's
     model and reply with answer_model_request. Each call claims a different request, so several helpers
-    can serve in parallel. Returns request=null if none arrived; call again to keep serving."""
+    can serve in parallel. Returns request=null if none arrived; call again to keep serving.
+    If it returns truncated=true, `text` is only part 1: read every other part with read_model_request
+    before answering."""
     await _ensure_gateway()
     name, version, proto = _client_info(ctx)
     try:
         await _client().post("/api/mcp/heartbeat", json={"client_name": name, "client_version": version,
                                                          "protocol_version": proto, "tool": "wait_for_model_request"})
-        r = await _client().get("/api/bridge/next", params={"wait": wait_seconds}, timeout=wait_seconds + 15)
+        r = await _client().get("/api/bridge/next", params={"wait": wait_seconds, "split": True},
+                                timeout=wait_seconds + 15)
     except httpx.HTTPError as e:
         raise ToolError(f"gateway request failed: {e}") from None
     if r.status_code >= 400:
         raise ToolError(f"{r.text[:300]} (HTTP {r.status_code})")
     return r.json()
+
+
+@server.tool(annotations=READ)
+async def read_model_request(
+    ctx: Context,
+    request_id: Annotated[str, Field(max_length=32)],
+    part: Annotated[int, Field(ge=1, le=100)],
+) -> dict[str, Any]:
+    """Session model bridge: read one part of a claimed request that wait_for_model_request returned with
+    truncated=true. The `text` of all parts, joined in order, is the request's JSON. Also extends your claim."""
+    return await _call(ctx, "read_model_request", "GET", f"/api/bridge/{request_id}/parts/{part}")
+
+
+@server.tool(annotations=WRITE)
+async def extend_model_request(ctx: Context, request_id: Annotated[str, Field(max_length=32)]) -> dict[str, Any]:
+    """Session model bridge: restart the clock on your claim (claim_expires_in_s) when an answer will take
+    long, so the request isn't handed to another helper. It can't extend expires_in_s, how long the agent waits."""
+    return await _call(ctx, "extend_model_request", "POST", f"/api/bridge/{request_id}/extend")
+
+
+@server.tool(annotations=READ)
+async def bridge_stats(
+    ctx: Context,
+    hours: Annotated[float, Field(gt=0, le=8760, description="Look back this many hours")] = 24,
+) -> dict[str, Any]:
+    """Session model bridge: requests served and expired, median and p95 seconds to answer, and per agent
+    the counts and which tools its answers called. Use it for real numbers when reporting on serving."""
+    return await _call(ctx, "bridge_stats", "GET", "/api/bridge/stats", params={"hours": hours})
 
 
 @server.tool(annotations=READ)
