@@ -25,16 +25,9 @@ free, unlimited or meant for production.
 nokey crashtest python trip_agent.py
 ```
 
-```
-rate-limit at step 3     survives  same output
-server-error at step 3   survives  same output
-bad-args at step 2       CRASHES   KeyError: 'expression'
-broken-json at step 2    CRASHES   json.decoder.JSONDecodeError: Unterminated string ...
-unknown-tool at step 2   survives  output differs, check it: Paris is 878 km from Berlin ...
-empty at step 3          CRASHES   KeyError: 'error'
-```
+![nokey crashtest breaks the sample agent in seven ways: it survives four and crashes on bad arguments, broken JSON and an empty answer. nokey show then explains one crash](docs/images/crashtest.gif)
 
-<sub>A real result for the sample agent, shortened.</sub>
+<sub>A real result for the sample agent, redrawn for readability with the command, waits and long lines shortened.</sub>
 
 Every model call goes through your machine, so you can also:
 
