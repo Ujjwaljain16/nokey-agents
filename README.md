@@ -14,11 +14,54 @@ nokey run python my_agent.py
 <sub>A real run of [trip_agent.py](examples/agents/trip_agent.py), redrawn for readability with the waits shortened.</sub>
 
 Your agent runs unchanged, and the Claude Code session you're already signed in to answers its model
-calls, including tool calls. It works with the OpenAI and Anthropic Python SDKs, and most frameworks built on
-them.
+calls, including tool calls. It works with the OpenAI and Anthropic SDKs, and most frameworks built on them.
 
 It's for building and testing your own agents on your own machine. It runs on your Claude plan, so it isn't
 free, unlimited or meant for production.
+
+## Find out what breaks your agent
+
+```
+nokey crashtest python trip_agent.py
+```
+
+```
+rate-limit at step 3     survives  same output
+server-error at step 3   survives  same output
+bad-args at step 2       CRASHES   KeyError: 'expression'
+broken-json at step 2    CRASHES   json.decoder.JSONDecodeError: Unterminated string ...
+unknown-tool at step 2   survives  output differs, check it: Paris is 878 km from Berlin ...
+empty at step 3          CRASHES   KeyError: 'error'
+```
+
+<sub>A real result for the sample agent, shortened.</sub>
+
+Every model call goes through your machine, so you can also:
+
+| | |
+|---|---|
+| `nokey run --step` | See each answer before your agent does, and edit it |
+| `nokey replay --from 3` | Run again with saved answers, then live from step 3 |
+| `nokey explain` | Ask Claude where the run went wrong |
+| `nokey save` | Turn a run into a test that needs no key and no model |
+
+All of it: [debug your agent](docs/debugging.md).
+
+## Common questions
+
+**Does Claude Code have to stay open?** Yes. One chat running `/serve-agent` answers the calls, so keep it
+open. To run without a chat, use the [`claude-headless`](docs/model-backends.md) model after one
+`claude setup-token`.
+
+**How do I connect my Claude account?** You don't. Be signed in to Claude Desktop and run `nokey setup`. This
+tool never sees your login.
+
+**Can I use it as the API for my own app?** Yes, while the app runs on your machine and you are the one using
+it.
+
+**Can other people use that app?** No. The gateway only listens on your machine, and Anthropic doesn't allow
+developers to route their users' requests through a Claude plan. Rate limits don't change that. Use a real
+API key once others use it; your agent's code stays the same.
 
 ## Get started
 
@@ -81,11 +124,12 @@ can watch.
 
 | | |
 |---|---|
-| OpenAI Chat Completions and Anthropic Messages | Yes, in any language |
+| OpenAI Chat Completions, OpenAI Responses and Anthropic Messages | Yes, in Python and JavaScript, including the OpenAI Agents SDK |
 | Tool calls, several at once, forced tool choice | Yes; arguments are checked against your schema |
-| Streaming | Yes, but the whole answer arrives at once |
-| Structured output | Claude follows it; the gateway doesn't check it |
-| Images, audio, embeddings, the OpenAI Responses API | No |
+| Streaming | Yes. In a chat the whole answer arrives at once; `claude-headless` sends plain text as it's written |
+| Structured output | Yes; answers that don't match your JSON schema go back to Claude to fix |
+| Images | Yes, when sent inline (base64), in a chat. Web links aren't fetched |
+| Audio, documents, embeddings, OpenAI's hosted tools | No |
 | Speed | Seconds per call. With parallel helpers, typically 17 s |
 | Size | Up to 200,000 characters per request |
 
@@ -126,12 +170,12 @@ Trade-offs, billing and setup: [model backends](docs/model-backends.md).
 - **[Workflows](docs/workflows.md):** a LangGraph example with human approval.
 - **Dashboard:** runs, traces, usage and approvals at `http://127.0.0.1:3765`
   ([setup](dashboard/README.md)).
-- **[27 MCP tools](docs/mcp-tools.md)**, so you can ask Claude to do any of this in the chat.
+- **[30 MCP tools](docs/mcp-tools.md)**, so you can ask Claude to do any of this in the chat.
 
 ## Docs
 
 - **Start:** [Quickstart](docs/quickstart.md) · [Troubleshooting](docs/troubleshooting.md)
-- **Run agents:** [Model backends](docs/model-backends.md) · [Session bridge](docs/session-bridge.md) ·
+- **Run agents:** [Debugging](docs/debugging.md) · [Model backends](docs/model-backends.md) · [Session bridge](docs/session-bridge.md) ·
   [Security](docs/security.md) · [Configuration](docs/configuration.md)
 - **Evaluate agents:** [Agent runner](docs/agent-runner.md) · [Evaluations](docs/evaluations.md) ·
   [Workflows](docs/workflows.md)
