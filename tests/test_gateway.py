@@ -161,3 +161,29 @@ def test_refuses_public_bind(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway, "get_settings", lambda: Settings(home=tmp_path, host="0.0.0.0", _env_file=None))
     with pytest.raises(SystemExit):
         gateway.main()
+
+
+async def test_reading_traces_waits_for_a_flush_in_progress(gw):
+    """Regression: spans the background flush had taken off the queue but not saved yet were missing from the reply."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from companion.telemetry import flush_spans, tracer
+
+    await flush_spans(gw.core.sessions)
+    saving = asyncio.Event()
+
+    @asynccontextmanager
+    async def slow_sessions():
+        async with gw.core.sessions() as s:
+            saving.set()
+            await asyncio.sleep(0.5)
+            yield s
+
+    with tracer().start_as_current_span("slow-save"):
+        pass
+    flush = asyncio.create_task(flush_spans(slow_sessions))
+    await saving.wait()
+    names = [sp["name"] for sp in (await gw.get("/api/traces")).json()]
+    await flush
+    assert "slow-save" in names

@@ -12,6 +12,7 @@ import os
 import queue
 import sys
 from datetime import datetime, timezone
+from weakref import WeakKeyDictionary
 
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
@@ -71,18 +72,24 @@ def tracer():
     return trace.get_tracer("companion")
 
 
+# One lock per event loop, since asyncio locks can't be shared between loops.
+_flush_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+
+
 async def flush_spans(sessions: async_sessionmaker[AsyncSession]) -> int:
-    batch: list[TraceSpan] = []
-    while True:
-        try:
-            batch.append(_pending.get_nowait())
-        except queue.Empty:
-            break
-    if batch:
-        async with sessions() as s:
-            s.add_all(batch)
-            await s.commit()
-    return len(batch)
+    # Holding the lock until the commit makes a reader wait for spans another flush has taken but not saved.
+    async with _flush_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
+        batch: list[TraceSpan] = []
+        while True:
+            try:
+                batch.append(_pending.get_nowait())
+            except queue.Empty:
+                break
+        if batch:
+            async with sessions() as s:
+                s.add_all(batch)
+                await s.commit()
+        return len(batch)
 
 
 async def span_flush_loop(sessions: async_sessionmaker[AsyncSession]) -> None:
