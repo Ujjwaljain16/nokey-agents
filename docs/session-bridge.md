@@ -24,6 +24,9 @@ writes in your chat.
 
 ## Connect an agent
 
+The easy way is `nokey run python my_agent.py`, which needs no code changes. It sets the values below as
+environment variables for that process. To set them in your code instead:
+
 | | OpenAI format | Anthropic format |
 |---|---|---|
 | Base URL | `http://127.0.0.1:8765/v1` | `http://127.0.0.1:8765` |
@@ -59,7 +62,13 @@ duplicate request that Claude would also have to answer.
 
 In the Code tab run `/serve-agent` (or say "serve my agent"). Claude loops `wait_for_model_request` →
 `answer_model_request` until no request arrives. For independent, parallel answers use
-`/serve-agent-parallel` instead. Then run your agent. Try the examples:
+`/serve-agent-parallel` instead. While the queue is empty, both run `python -m companion.bridge_wait` in
+the background and Claude sleeps until it exits, so waiting costs no model turns.
+
+To see one investigation's requests as a group, send its id in the `X-Companion-Tag` header; it appears
+in `watch_model_requests`.
+
+Then run your agent. Try the examples:
 
 ```powershell
 uv run python examples/agents/trip_agent.py "How far is Paris from Berlin by road, in miles?"
@@ -74,24 +83,31 @@ uv run python examples/agents/anthropic_sdk_agent.py
 | Feature | Status |
 |---|---|
 | Text replies | yes |
-| Tool calling, including several calls in one reply | yes; the gateway rejects tool names the request didn't offer |
+| Tool calling, including several calls in one reply | yes; the gateway rejects tool names the request didn't offer and arguments that don't match the tool's schema |
 | Tool results / multi-turn history | yes; normalized for Claude as `role: tool` messages |
 | Streaming (`stream: true`) | yes, as valid SSE in both formats, but the whole answer arrives at once when Claude replies |
-| Structured output (`response_format`, forced `tool_choice`) | passed to Claude, who follows it; **not validated** by the gateway |
-| Images | replaced with `[image omitted]` |
+| `tool_choice` | enforced in both formats: `none`, `required`/`any`, and one named tool |
+| Structured output (`response_format`) | passed to Claude, who follows it; **not validated** by the gateway |
+| Images, documents, audio | **not supported**: replaced with a mark such as `[image omitted]`, so the model knows something is missing |
+| `max_tokens`, `temperature`, `stop` | `max_tokens` is shown to Claude but not enforced; the others are ignored |
+| Thinking blocks in the history | dropped |
 | Token usage | returned, but **estimated** (characters / 4); no cache fields |
 | Cost | recorded as $0 (runs on your Claude plan) |
-| Prompt caching, `count_tokens`, batches | not supported |
+| OpenAI Responses API, embeddings, prompt caching, `count_tokens`, batches | not supported; the first two return a 404 that says what to use |
 
 ## Limits
 
-- **Speed:** each call is one turn in the chat, typically a few seconds. `/serve-agent` serves one at a
+- **Speed:** each call is one turn in the chat, typically a few seconds. With parallel helpers, a typical
+  answer took 17 s and the slowest 5% over 41 s, across 870 real requests; that includes waiting for a
+  helper to start. `/serve-agent` serves one at a
   time; `/serve-agent-parallel` answers several at once with fresh helpers. Requests are claimed, so
   no two servers answer the same one.
 - **Someone has to serve:** with no session serving, a request waits up to `COMPANION_BRIDGE_TIMEOUT_S`
   (900 s), then gets a 504.
-- **One model:** every answer comes from the model running the serving session, whatever model id you
-  send, so model routing or tiers have no effect.
+- **One model per serving chat:** every `claude-session` answer comes from the model that chat or its
+  helpers run on, whatever model id you send. To pick a model per request, use `claude-headless/<model>`.
+- **Usage limits:** 1,000 requests a day, 30 a minute and 8 at once by default, then HTTP 429. See
+  [configuration](configuration.md#usage-limits).
 - **Size:** a request's messages plus tools are capped at 200,000 characters (HTTP 413 above that).
 - **Disconnects:** if your agent gives up on a request, the gateway expires it and Claude never sees
   it.

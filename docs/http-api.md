@@ -88,8 +88,13 @@ Execution statuses: `queued`, `running`, `waiting` (on a session task or approva
 | POST | `/v1/messages` | Anthropic Messages format, `stream` supported |
 | GET | `/v1/models` | `claude-session`, `claude-headless` |
 | GET | `/api/bridge/backends` | Default backend, waiting requests, headless CLI status |
-| GET | `/api/bridge/next?wait=` | Claim the next unclaimed session request (used by `wait_for_model_request`) |
-| GET | `/api/bridge/pending?wait=` | Unclaimed/claimed counts and ids, no contents; waits for an unclaimed one |
-| POST | `/api/bridge/{request_id}/answer` | `{content?, tool_calls?: [{name, arguments}]}` |
+| GET | `/api/bridge/next?wait=&split=` | Claim the next unclaimed session request (used by `wait_for_model_request`). With `split=true`, requests over 24,000 characters return `truncated`, `size_chars`, `parts` and the first part's `text` |
+| GET | `/api/bridge/{request_id}/parts/{n}` | Part `n` of a claimed request; also extends the claim |
+| POST | `/api/bridge/{request_id}/extend` | Restart the claim's clock |
+| GET | `/api/bridge/pending?wait=` | Unclaimed/claimed counts, `free_slots`, today's `usage` against the limits, ids, agent, tag, `expires_in_s`, `claim_expires_in_s`, no contents; waits for an unclaimed one |
+| GET | `/api/bridge/stats?hours=` | Served, expired, p50/p95 seconds to answer, by agent |
+| POST | `/api/bridge/{request_id}/answer` | `{content?, tool_calls?: [{name, arguments}]}`. Repeating the same answer is safe. 422 `invalid_arguments`: tool arguments don't match the schema; fix and answer again. 409 `already_answered`: another answer was delivered. 410 `expired`: the agent stopped waiting |
+
+`/v1/*` calls over a [usage limit](configuration.md#usage-limits) get HTTP 429 with `Retry-After`.
 
 Optional request headers: `X-Agent-Name`, `X-Companion-Tag`. The model id picks the backend: `claude-session` → chat, `claude-headless[/<model>]` → `claude -p`, anything else → `COMPANION_BRIDGE_DEFAULT_BACKEND`.

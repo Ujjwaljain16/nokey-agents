@@ -13,7 +13,7 @@ command. Start from [examples/agents.toml](../examples/agents.toml):
 [agents.trip]
 description = "Travel agent on the plain OpenAI SDK"
 command = ["uv", "run", "--no-sync", "python", "examples/agents/trip_agent_runner.py"]
-cwd = "D:/Projects/claude-companion"
+cwd = "D:/Projects/nokey-agents"
 timeout_s = 900
 env = { MY_SETTING = "x" }
 ```

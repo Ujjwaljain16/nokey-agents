@@ -1,6 +1,6 @@
 # MCP tools
 
-The `companion` MCP server exposes 24 tools to the Claude Code session. Each one validates its input
+The `companion` MCP server exposes 27 tools to the Claude Code session. Each one validates its input
 against a JSON Schema, returns structured JSON, and turns gateway errors into tool errors with the
 reason. Read-only tools carry the `readOnlyHint` annotation.
 
@@ -49,9 +49,12 @@ tool call stops the wait, not the job; use `cancel_execution` for that.
 
 | Tool | Does | Key inputs |
 |---|---|---|
-| `wait_for_model_request` | Claim the next model call from an agent (model `claude-session`), or `null`. Each call claims a different request | `wait_seconds` (default 45) |
-| `watch_model_requests` | Counts of unclaimed and claimed requests, without contents, for a coordinator starting one helper per request | `wait_seconds` |
+| `wait_for_model_request` | Claim the next model call from an agent (model `claude-session`), or `null`. Each call claims a different request. Large requests come back with `truncated: true` and part 1 | `wait_seconds` (default 45) |
+| `read_model_request` | Read another part of a large claimed request; also extends the claim | `request_id`, `part` |
+| `extend_model_request` | Restart the claim's clock when an answer takes long | `request_id` |
+| `watch_model_requests` | Counts of unclaimed and claimed requests, with agent, tag and time left but no contents, for a coordinator starting one helper per request | `wait_seconds` |
 | `answer_model_request` | Reply to that call as the agent's model | `request_id`, `content`, `tool_calls` (`[{name, arguments}]`) |
+| `bridge_stats` | Served and expired counts, median and p95 seconds to answer, and per agent the counts and tools called | `hours` (default 24) |
 
 See [model-backends.md](model-backends.md) and [session-bridge.md](session-bridge.md). The `/serve-agent` and `/serve-agent-parallel` commands and the `model-responder` subagent in `.claude/` drive these tools for you.
 

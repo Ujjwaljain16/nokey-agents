@@ -1,5 +1,29 @@
 # Troubleshooting
 
+Start with the doctor. (No `companion` command? Run `uv tool install --editable .` in this repository.) It checks the install, token, port, gateway, MCP server and project, and prints the
+fix for each problem:
+
+```powershell
+nokey doctor
+```
+
+## The gateway hangs
+
+Any companion tool call replaces it: if the gateway holds its port but doesn't answer for 15 seconds, the
+MCP server stops it and starts a new one. To do it by hand:
+
+```powershell
+nokey doctor --restart
+```
+
+Requests being served at that moment are lost. Only a process confirmed to be this gateway is stopped, so
+with another program on the port you get a message instead.
+
+## 429 `daily_limit` or `rate_limit`
+
+A [usage limit](configuration.md#usage-limits) protects your Claude plan. Check that the agent isn't in a
+loop before you raise it.
+
 ## The `companion` tools don't show up in the Code tab
 
 - The session must be started in this repository, or in a project whose `.mcp.json` lists `companion`.
@@ -53,10 +77,17 @@ Install Claude Code so `claude` is on PATH, or set `COMPANION_CLAUDE_BIN` to the
 The CLI's reply didn't fit the `{content, tool_calls}` schema, or it named a tool you didn't offer,
 on both tries. Check that your tool definitions have names and JSON-schema parameters.
 
+## Answering fails with `expired` or `already_answered`
+
+`expired` (HTTP 410): the agent hung up or timed out before the answer came, so nothing can be delivered.
+Raise the agent's own client timeout if it happens often. `already_answered` (HTTP 409): another helper's
+answer was delivered first. Don't retry either one.
+
 ## Two helpers answered the same request
 
 They can't: requests are claimed atomically. A claim that isn't answered within
-`COMPANION_BRIDGE_CLAIM_TTL_S` is handed out again, so if a helper is very slow, raise that value.
+`COMPANION_BRIDGE_CLAIM_TTL_S` is handed out again, so if a helper is very slow, have it call
+`extend_model_request`, or raise that value.
 
 ## Bridge returns 401
 
@@ -81,8 +112,8 @@ errors). Names allow letters, digits, `_`, `.` and `-`.
 
 ## `uv sync` fails: "failed to remove file ... companion-mcp.exe ... used by another process"
 
-The Code session's MCP server holds the executable open. Either install without touching the project,
-`uv pip install <package>`, or stop that session and run `uv sync` again.
+A Code session started with an older `.mcp.json` holds the executable open. Close those sessions and run
+`uv sync` again. The current `.mcp.json` doesn't use that file, so new sessions don't cause this.
 
 ## "database is locked"
 

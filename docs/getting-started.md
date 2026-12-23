@@ -1,16 +1,22 @@
 # Getting started
 
+Just want to see an agent run on Claude? Use the one-page [quickstart](quickstart.md).
+
 ## 1. Install
 
 Requirements: Windows, macOS or Linux; Python 3.11+; [uv](https://docs.astral.sh/uv/); Claude Desktop
 with the Code tab. For the dashboard you also need Node 20+ and pnpm.
 
 ```powershell
-cd D:\Projects\claude-companion
+cd D:\Projects\nokey-agents
 uv sync
 ```
 
-That creates `.venv` and installs the `companion-gateway` and `companion-mcp` commands.
+Then make the `companion` command available in every folder:
+
+```powershell
+uv tool install --editable .
+```
 
 ## 2. Connect Claude Desktop
 
@@ -19,7 +25,7 @@ That creates `.venv` and installs the `companion-gateway` and `companion-mcp` co
 
    ```json
    { "mcpServers": { "companion": { "type": "stdio", "command": "uv",
-       "args": ["run", "--frozen", "--quiet", "companion-mcp"], "env": {} } } }
+       "args": ["run", "--no-sync", "--quiet", "python", "-m", "companion.mcp_server"], "env": {} } } }
    ```
 
    It asks once whether to allow the `companion` server. Allow it. That's the only setup step: no
@@ -33,16 +39,19 @@ Claude Code asks before each tool call unless you allow the tool. You can allow 
 
 ### Using the tools from other projects
 
-Add the same entry to that project's `.mcp.json`, pointing uv at this repository:
+From this repository, run:
 
-```json
-{ "mcpServers": { "companion": { "type": "stdio", "command": "uv",
-    "args": ["run", "--frozen", "--quiet", "--directory", "D:\\Projects\\claude-companion", "companion-mcp"] } } }
+```powershell
+nokey setup D:\path\to\your-project
 ```
+
+It adds `companion` to that project's `.mcp.json` and copies the `/serve-agent` commands and the helper. It
+never overwrites a file you already have.
 
 ### After updating this repository
 
-A running Code session keeps the MCP server it started with. To pick up new or changed tools, reconnect
+Run `uv sync`, then `nokey doctor --restart`. A running Code session keeps the
+MCP server it started with. To pick up new or changed tools, reconnect
 the `companion` server (type `/mcp` in the message box and reconnect it) or start a new session.
 
 ## 3. First evaluation (no keys needed)
