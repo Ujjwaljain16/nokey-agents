@@ -9,6 +9,10 @@ You have an agent. It wants `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, and you don
 nokey run python my_agent.py
 ```
 
+![An agent fails without an API key, then runs with nokey run while Claude Code answers its model calls](docs/images/demo.gif)
+
+<sub>A real run of [trip_agent.py](examples/agents/trip_agent.py), redrawn for readability with the waits shortened.</sub>
+
 Your agent runs unchanged, and the Claude Code session you're already signed in to answers its model
 calls, including tool calls. It works with the OpenAI and Anthropic Python SDKs, and most frameworks built on
 them.
