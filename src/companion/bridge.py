@@ -410,6 +410,9 @@ class Bridge:
                 raise ValueError(f"tool(s) {unknown} are not offered in this request; offered: {sorted(known)}")
             if not ans.content and not ans.tool_calls:
                 raise ValueError("give content, tool_calls, or both")
+            wrong = choice_problem(task.payload.get("tool_choice"), task.payload.get("tools", []), ans.tool_calls)
+            if wrong:
+                raise ValueError(f"tool_choice: nothing was delivered; {wrong}. Answer again")
             problems = argument_problems(task.payload.get("tools", []), ans.tool_calls)
             if problems:
                 raise ValueError("invalid_arguments: nothing was delivered; fix these and answer again: " + "; ".join(problems))
@@ -422,6 +425,22 @@ class Bridge:
             await s.commit()
         fut.set_result(ans)
         return {"request_id": task_id, "delivered": True, "tool_calls": [c.name for c in ans.tool_calls]}
+
+
+def choice_problem(choice: Any, tools: list[dict], calls: list[ToolCallIn]) -> str | None:
+    """Checks an answer against `tool_choice`, in the OpenAI or the Anthropic spelling."""
+    kind = choice.get("type") if isinstance(choice, dict) else choice
+    if kind == "none":
+        return "this request allows no tool calls" if calls else None
+    if not tools:
+        return None
+    if kind in ("required", "any"):
+        return None if calls else "this request requires a tool call"
+    if kind in ("tool", "function"):
+        name = choice.get("name") or (choice.get("function") or {}).get("name")
+        if name and (not calls or any(c.name != name for c in calls)):
+            return f"this request requires a call to {name}, and no other tool"
+    return None
 
 
 def argument_problems(tools: list[dict], calls: list[ToolCallIn], limit: int = 5) -> list[str]:
