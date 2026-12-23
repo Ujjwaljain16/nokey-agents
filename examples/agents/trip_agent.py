@@ -1,11 +1,6 @@
-"""A small tool-calling agent written against the plain OpenAI SDK.
+"""A small tool-calling agent on the plain OpenAI SDK. Nothing in it knows about Claude or this project.
 
-Nothing in it knows about Claude Desktop: point base_url anywhere
-OpenAI-compatible. Pointed at the companion gateway with model
-"claude-session", its model calls are answered by the Claude session in the
-Code tab (which must be serving: ask Claude to "serve my agent's model requests").
-
-    nokey run uv run --no-sync python examples/agents/trip_agent.py "How far is Paris from Berlin, and what is that in miles?"
+    nokey run uv run --no-sync python examples/agents/trip_agent.py "How far is Paris from Berlin by road, in miles?"
 """
 
 from __future__ import annotations
@@ -15,7 +10,6 @@ import json
 import operator
 import os
 import sys
-from pathlib import Path
 
 from openai import OpenAI
 
@@ -55,7 +49,7 @@ def run_tool(name: str, args: dict) -> str:
     return json.dumps({"error": f"unknown tool {name}"})
 
 
-def run(question: str, client: OpenAI, model: str, max_steps: int = 6) -> dict:
+def run(question: str, client: OpenAI, model: str, max_steps: int = 6, on_tool=None) -> dict:
     messages = [{"role": "system", "content": "You are a travel assistant. Use the tools for facts and arithmetic; "
                                               "answer in one sentence."},
                 {"role": "user", "content": question}]
@@ -70,17 +64,17 @@ def run(question: str, client: OpenAI, model: str, max_steps: int = 6) -> dict:
             args = json.loads(call.function.arguments)
             result = run_tool(call.function.name, args)
             trajectory.append({"name": call.function.name, "args": args, "ok": "error" not in result, "result": json.loads(result)})
+            if on_tool:
+                on_tool(call.function.name, args, result)
             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
     return {"answer": None, "steps": max_steps, "tool_calls": trajectory, "error": "step limit reached"}
 
 
-def gateway_client() -> OpenAI:
-    home = Path(os.environ.get("COMPANION_HOME", Path.home() / ".claude-companion"))
-    port = os.environ.get("COMPANION_PORT", "8765")
-    return OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key=(home / "gateway.token").read_text().strip(),
-                  default_headers={"X-Agent-Name": "trip_agent"}, timeout=900)
+def show(name: str, args: dict, result: str) -> None:
+    print(f"  {name}({', '.join(map(str, args.values()))}) -> {result}", flush=True)
 
 
 if __name__ == "__main__":
-    q = " ".join(sys.argv[1:]) or "How far is Paris from Berlin by road, and what is that in miles?"
-    print(json.dumps(run(q, gateway_client(), os.environ.get("AGENT_MODEL", "claude-session")), indent=2))
+    question = " ".join(sys.argv[1:]) or "How far is Paris from Berlin by road, in miles?"
+    result = run(question, OpenAI(), os.environ.get("AGENT_MODEL", "gpt-4o"), on_tool=show)
+    print(result["answer"] or result["error"])

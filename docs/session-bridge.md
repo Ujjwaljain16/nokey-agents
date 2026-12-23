@@ -71,7 +71,7 @@ in `watch_model_requests`.
 Then run your agent. Try the examples:
 
 ```powershell
-uv run python examples/agents/trip_agent.py "How far is Paris from Berlin by road, in miles?"
+nokey run uv run --no-sync python examples/agents/trip_agent.py "How far is Paris from Berlin by road, in miles?"
 ```
 
 ```powershell
