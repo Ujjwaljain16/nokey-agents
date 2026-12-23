@@ -1,5 +1,8 @@
 # Configuration
 
+NoKey Agents was first called Claude Companion. The MCP server (`companion`), the `COMPANION_*` settings and
+the `~/.claude-companion` folder keep that name, so existing setups keep working.
+
 Settings come from environment variables or a `.env` file. The gateway reads
 `%USERPROFILE%\.claude-companion\.env` (or `$COMPANION_HOME/.env`), then `.env` in its working
 directory. Restart the gateway after changing them.
@@ -19,6 +22,26 @@ directory. Restart the gateway after changing them.
 | `COMPANION_BRIDGE_DEFAULT_BACKEND` | `session` | Backend for model ids other than `claude-session` / `claude-headless*`: `session` or `headless` |
 | `COMPANION_AGENTS_FILE` | `<home>/agents.toml` | Agent registry |
 | `COMPANION_PRICING_FILE` | – | JSON `{"model-id": [input_usd_per_mtok, output_usd_per_mtok]}` added to the built-in prices |
+
+## Usage limits
+
+Serving runs on your own Claude plan, so a looping agent has to hit a wall. These cover both
+`claude-session` and `claude-headless`. A request over a limit gets HTTP 429 with a `Retry-After` header.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COMPANION_BRIDGE_DAILY_LIMIT` | `1000` | Requests per day, reset at local midnight; `0` turns it off |
+| `COMPANION_BRIDGE_PER_MINUTE_LIMIT` | `30` | Requests in any 60 seconds; `0` turns it off |
+| `COMPANION_BRIDGE_MAX_HELPERS` | `8` | `claude-session` requests being answered at once, however many helpers a chat starts |
+
+They count requests, not tokens, because the gateway can't see your plan's usage. Today's count is on the
+dashboard's Usage page, in `nokey doctor`, and in `watch_model_requests`.
+
+## Stored request text
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COMPANION_BRIDGE_RETENTION_DAYS` | – (keep) | Days to keep the text of finished `claude-session` requests; `0` removes it right away. See [security](security.md#what-is-stored-and-for-how-long) |
 
 ## Permissions
 
@@ -85,6 +108,7 @@ It uses `COMPANION_HOME`, `COMPANION_PORT` and `COMPANION_GATEWAY_URL` the same 
   .env                 provider keys and settings (you create it)
   agents.toml          agent registry (you create it)
   gateway.token        random local API token, created on first start
+  gateway.pid          which process is the gateway, so a hung one can be replaced
   companion.db         SQLite database (unless COMPANION_DATABASE_URL is set)
   checkpoints.db       LangGraph workflow checkpoints
   gateway.log          log of a gateway started by the MCP server

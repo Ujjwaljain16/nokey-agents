@@ -58,6 +58,43 @@ recorded.
 - `COMPANION_CLAUDE_OAUTH_TOKEN` grants access to your Claude subscription. Keep it in the git-ignored
   `.env` and treat it like a password. Don't use it to serve other people.
 
+## Serving agents you don't fully trust
+
+Everything in a bridge request is untrusted text: the agent's prompt, and any web page, log or document
+it read. It can contain instructions aimed at the Claude that answers. What limits the damage is which
+tools that Claude has.
+
+| | `/serve-agent-parallel` | `/serve-agent` |
+|---|---|---|
+| Who reads the request | A `model-responder` helper | Your chat itself |
+| Tools it has | Only claim, read, extend and answer a bridge request | Everything your session has, including shell and files |
+| Use it for | Any agent | Your own agents, with input you trust |
+
+- **Never give `model-responder` a shell, file, web or other MCP tool.** A malicious request could then
+  use it on your machine. A test fails if the shipped helper gets any tool beyond the bridge ones.
+- With `/serve-agent`, keep Claude Code's permission prompts on, and don't use a mode that skips them.
+- A helper can still be talked into a wrong answer. That answer only goes back to the agent that asked,
+  so treat it like any model output: your agent decides what its tools may do.
+- Anyone with the gateway token can use your Claude plan, up to the
+  [usage limits](configuration.md#usage-limits). Don't share it.
+
+## What is stored, and for how long
+
+| Where | What | Kept |
+|---|---|---|
+| `companion.db` | Full text of each `claude-session` request and answer | Until you delete it, unless you set `COMPANION_BRIDGE_RETENTION_DAYS` |
+| `companion.db` | Counts, timings, agent names, tags, tool names, token estimates | Until you delete it |
+| `companion.db`, `agent_runs/`, `reports/` | Evaluation inputs, outputs and trajectories | Until you delete them |
+| `~/.claude/projects/` | Claude Code's own transcripts of the chats and helpers that answered, including the request text | Set by Claude Code, not by this project |
+
+- `COMPANION_BRIDGE_RETENTION_DAYS=0` removes a bridge request's text as soon as it finishes. `7` removes
+  it after 7 days, including requests already stored. Counts and timings stay, so stats keep working.
+- Removed text is overwritten in the SQLite file, but a copy can stay in `companion.db-wal` for a while,
+  and in any backup you made.
+- The setting doesn't touch evaluation data or Claude Code's transcripts. For those transcripts, see
+  `cleanupPeriodDays` in Claude Code's settings.
+- `claude-headless` requests are never stored in the database, and the CLI is told not to save a session.
+
 ## Secrets
 
 - Provider keys live in `~/.claude-companion/.env`, are held as secret strings, and are never returned
