@@ -3,7 +3,7 @@
     "companion": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "--frozen", "--quiet", "companion-mcp"],
+      "args": ["run", "--no-sync", "--quiet", "python", "-m", "companion.mcp_server"],
       "env": {}
     }
   }
