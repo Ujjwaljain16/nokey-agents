@@ -26,6 +26,8 @@ dependencies = [
 postgres = ["asyncpg>=0.30"]
 
 [project.scripts]
+nokey = "companion.cli:main"
+companion = "companion.cli:main"
 companion-gateway = "companion.gateway:main"
 companion-mcp = "companion.mcp_server:main"
 companion-headless-check = "companion.headless_check:main"
