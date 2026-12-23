@@ -73,9 +73,14 @@ def _text(content: Any) -> str:
     for p in content:
         if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"):
             parts.append(p.get("text", ""))
-        elif isinstance(p, dict) and p.get("type") in ("image_url", "image"):
-            parts.append("[image omitted]")
+        elif isinstance(p, dict):
+            parts.append(_omitted(p.get("type")))
     return "\n".join(parts)
+
+
+def _omitted(kind: Any) -> str:
+    """Leaves a visible mark, so the model can say it didn't get something instead of guessing."""
+    return f"[{'image' if kind in ('image_url', 'input_image') else kind or 'content'} omitted]"
 
 
 def normalize_openai(body: dict) -> dict:
@@ -122,6 +127,8 @@ def normalize_anthropic(body: dict) -> dict:
             elif kind == "tool_result":
                 messages.append({"role": "tool", "tool_call_id": block.get("tool_use_id"),
                                  "content": _text(block.get("content")), "is_error": block.get("is_error", False)})
+            elif kind not in ("thinking", "redacted_thinking"):
+                text.append(_omitted(kind))
         if text or calls:
             out: dict[str, Any] = {"role": m["role"], "content": "\n".join(text)}
             if calls:
