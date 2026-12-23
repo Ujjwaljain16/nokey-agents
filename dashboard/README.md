@@ -9,8 +9,9 @@ pnpm build
 pnpm start        # http://127.0.0.1:3765
 ```
 
-`pnpm dev` runs the dev server on the same address. The gateway must be running
-(`uv run companion-gateway` in the repository root). Set `COMPANION_HOME`, `COMPANION_PORT` or
+`pnpm dev` runs the dev server on the same address. The gateway must be running.
+Start it yourself with `uv run companion-gateway` in the repository root: one that the MCP server starts can
+stop when the Code session ends. Set `COMPANION_HOME`, `COMPANION_PORT` or
 `COMPANION_GATEWAY_URL` if you changed them for the gateway.
 
 Pages: Overview, Claude Desktop, MCP Tools, Providers, Models, Agents, Agent Workflows (human

@@ -22,6 +22,18 @@ Claude Code starts a fresh MCP server per session and stops it when the session 
 agent runs and workflows can take longer than that. They also have to be visible to the dashboard and
 resumable. So the gateway owns all state, and the MCP server is stateless.
 
+## Why Claude answers in a chat
+
+- **An MCP server can't ask the Code session's model for text.** Claude Code doesn't implement MCP sampling
+  ([open request](https://github.com/anthropics/claude-code/issues/1785)). So the gateway queues each model
+  call, and Claude picks it up with a tool, in the open, in your conversation.
+- **MCP tool calls have a time cap**, and progress messages don't extend it. So long jobs return an
+  `execution_id` at once, and tools wait at most 55 seconds.
+- **There's no documented way to read Claude Desktop's state.** The dashboard shows the last tool call, not a
+  live connection.
+
+There is no network interception, no reading of Desktop's sign-in data and no use of undocumented Desktop APIs.
+
 ## Data model
 
 ```

@@ -121,20 +121,18 @@ Trade-offs, billing and setup: [model backends](docs/model-backends.md).
   a judge.
 - **[Workflows](docs/workflows.md):** a LangGraph example with human approval.
 - **Dashboard:** runs, traces, usage and approvals at `http://127.0.0.1:3765`
-  ([setup](docs/getting-started.md#6-dashboard)).
+  ([setup](dashboard/README.md)).
 - **[27 MCP tools](docs/mcp-tools.md)**, so you can ask Claude to do any of this in the chat.
 
 ## Docs
 
-**Start:** [Quickstart](docs/quickstart.md) · [Getting started](docs/getting-started.md) ·
-[Troubleshooting](docs/troubleshooting.md)
-
-**Run agents:** [Model backends](docs/model-backends.md) · [Session bridge](docs/session-bridge.md) ·
-[Agent runner](docs/agent-runner.md) · [Evaluations](docs/evaluations.md) · [Workflows](docs/workflows.md)
-
-**Reference:** [Configuration](docs/configuration.md) · [MCP tools](docs/mcp-tools.md) ·
-[HTTP API](docs/http-api.md) · [Security](docs/security.md) · [Architecture](docs/architecture.md) ·
-[Desktop integration](docs/desktop-integration.md)
+- **Start:** [Quickstart](docs/quickstart.md) · [Troubleshooting](docs/troubleshooting.md)
+- **Run agents:** [Model backends](docs/model-backends.md) · [Session bridge](docs/session-bridge.md) ·
+  [Security](docs/security.md) · [Configuration](docs/configuration.md)
+- **Evaluate agents:** [Agent runner](docs/agent-runner.md) · [Evaluations](docs/evaluations.md) ·
+  [Workflows](docs/workflows.md)
+- **Internals:** [Architecture](docs/architecture.md) · [MCP tools](docs/mcp-tools.md) · HTTP API at
+  `http://127.0.0.1:8765/docs` while the gateway runs
 
 ## Development
 

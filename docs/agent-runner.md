@@ -121,7 +121,7 @@ Ask Claude, for example:
 > Run the agent `trip` over the `trip-questions` dataset with scorers contains and trajectory_match,
 > variants `v1` (config prompt=short) and `v2` (config prompt=detailed), then compare them.
 
-Or call the API directly: `POST /api/agents/runs` (see [http-api.md](http-api.md)).
+Or call the API directly: `POST /api/agents/runs` (all endpoints: `http://127.0.0.1:8765/docs`).
 
 | Option | Meaning |
 |---|---|

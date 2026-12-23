@@ -1,5 +1,12 @@
 # Evaluations
 
+To try one with no keys, ask Claude in the Code tab:
+
+> Create a dataset called `arith` with 5 questions like "What is 17 * 3? Reply with the number only." and
+> expected answers. Evaluate it with provider `session` and the `exact_match` scorer.
+
+Claude answers the questions as the model under test, the gateway scores them, and you get a report.
+
 ## Datasets
 
 A dataset is a named list of items. Creating a dataset with an existing name adds a new **immutable

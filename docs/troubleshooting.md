@@ -33,6 +33,8 @@ loop before you raise it.
 
 ## New or changed tools are missing after updating the code
 
+After a `git pull`, run `uv sync`, then `nokey doctor --restart`.
+
 A running session keeps the MCP server it started with. Reconnect `companion` (`/mcp` → reconnect) or
 start a new session.
 
