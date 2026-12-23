@@ -25,6 +25,7 @@ from companion.db import make_engine, migrate, sessionmaker
 from companion.models import AuditLog, Execution, McpClient, SessionTask, TraceSpan, UsageRecord, utcnow
 from companion.providers import ProviderError, ProviderRegistry
 from companion.scorers import SCORERS
+from companion import process
 from companion.telemetry import flush_spans, setup_logging, setup_tracing, span_flush_loop
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -471,7 +472,20 @@ def main() -> None:
     setup_logging()
     if settings.host not in LOCAL_HOSTS and not settings.allow_non_local_bind:
         raise SystemExit(f"refusing to bind {settings.host}; set COMPANION_ALLOW_NON_LOCAL_BIND=true if you really mean it")
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_config=None)
+    # Startup marks unfinished jobs as failed, so a second gateway must stop before it touches the database.
+    if process.port_open(settings.port, settings.host if settings.host in LOCAL_HOSTS else "127.0.0.1"):
+        raise SystemExit(f"port {settings.port} is already in use, probably by a running gateway; `companion doctor` tells you")
+
+    class Server(uvicorn.Server):
+        async def startup(self, sockets=None) -> None:
+            await super().startup(sockets)
+            if self.started:
+                process.write_pid(settings)
+
+    try:
+        Server(uvicorn.Config(create_app(settings), host=settings.host, port=settings.port, log_config=None)).run()
+    finally:
+        process.clear_pid(settings)
 
 
 if __name__ == "__main__":

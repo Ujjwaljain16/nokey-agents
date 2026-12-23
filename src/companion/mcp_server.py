@@ -25,7 +25,8 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from companion import __version__
-from companion.config import get_settings
+from companion import process
+from companion.config import Settings, get_settings
 
 INSTRUCTIONS = """\
 Tools for the user's local AI gateway (evaluations, datasets, experiments, agent workflows, traces, usage).
@@ -49,6 +50,10 @@ EXECUTE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentH
 
 _http: httpx.AsyncClient | None = None
 _started_gateway: subprocess.Popen | None = None
+# How long a gateway may accept connections without answering before it counts as hung.
+HANG_GRACE_S = 15.0
+# The first start after an install compiles every module, which can take well over 20 s.
+START_TIMEOUT_S = 90.0
 
 
 def _gateway_url() -> str:
@@ -74,6 +79,25 @@ async def _gateway_up() -> bool:
         return False
 
 
+async def _wait_or_stop_hung(s: Settings) -> bool:
+    """For a gateway that holds its port but doesn't answer. True once it answers, False once
+    the hung one is stopped and a new one can start."""
+    before = process.read_pid(s)
+    deadline = time.monotonic() + HANG_GRACE_S
+    while time.monotonic() < deadline:
+        await asyncio.sleep(1)
+        if await _gateway_up():
+            return True
+    # Another session may have restarted it meanwhile; never stop that new one.
+    if before is None or process.read_pid(s) != before or not await asyncio.to_thread(process.stop_gateway, s, before):
+        if await _gateway_up():
+            return True
+        raise ToolError(f"port {s.port} is in use but nothing answers there, and it can't be confirmed as this gateway, so it "
+                        "was left alone; run `companion doctor`")
+    print(f"stopped hung gateway process {before['pid']}", file=sys.stderr)
+    return False
+
+
 async def _ensure_gateway() -> None:
     """Start the gateway in the background if it is not running, so the Code
     tab works without a separate terminal. COMPANION_AUTOSTART=false turns this off."""
@@ -82,23 +106,23 @@ async def _ensure_gateway() -> None:
         return
     if os.environ.get("COMPANION_AUTOSTART", "true").lower() == "false":
         raise ToolError(f"gateway not reachable at {_gateway_url()}; start it with `uv run companion-gateway`")
-    # Start another one if the gateway we started earlier has since exited; only
-    # refuse while our own child is still alive but not answering.
-    if _started_gateway is not None and _started_gateway.poll() is None:
-        raise ToolError(f"the gateway started earlier is not answering at {_gateway_url()}; "
-                        f"see {get_settings().home / 'gateway.log'}")
     s = get_settings()
+    if process.port_open(s.port) and await _wait_or_stop_hung(s):
+        return
     s.ensure_home()
     log = open(s.home / "gateway.log", "ab")
     flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if sys.platform == "win32" else 0
     _started_gateway = subprocess.Popen([sys.executable, "-m", "companion.gateway"], stdout=log, stderr=log,
                                         stdin=subprocess.DEVNULL, creationflags=flags,
                                         start_new_session=sys.platform != "win32", close_fds=True)
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + START_TIMEOUT_S
     while time.monotonic() < deadline:
         await asyncio.sleep(0.5)
+        # Look at the port even if our child exited: another session may have started one first.
         if await _gateway_up():
             return
+        if _started_gateway.poll() is not None and not process.port_open(s.port):
+            break
     raise ToolError(f"started the gateway but it did not come up; see {s.home / 'gateway.log'}")
 
 
