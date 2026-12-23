@@ -1,120 +1,162 @@
-﻿# Claude Companion
+# NoKey Agents
 
-A local AI engineering workstation that you drive from the **Code tab of Claude Desktop**, using the
-session you're already signed in to. No extra login, no CLI install, and no Anthropic API key are
-needed.
+**Build AI agents with the Claude Code you already have. No API key.**
 
-It does three things:
-
-1. **Lets your own agents use Claude without an API key.** Point any OpenAI- or Anthropic-SDK agent at
-   the gateway. The model id picks who answers ([model backends](docs/model-backends.md)):
-   - `claude-session`: Claude answers in your Code tab chat, one at a time or with parallel helper
-     subagents. No setup.
-   - `claude-headless`: a fresh `claude -p` process per call. Fast, parallel and unattended, after a
-     one-time `claude setup-token`.
-2. **Evaluates your agents.** It runs your agent over a dataset and scores its answers and tool use.
-   You can compare prompt or model versions, catch regressions, group failures by cause, and export
-   HTML, CSV or JSON reports ([agent runner](docs/agent-runner.md)).
-3. **Gives you evaluation and experiment infrastructure:** versioned datasets, 11 deterministic scorers,
-   LLM or in-chat judges, experiments, LangGraph multi-agent workflows with human approval, traces,
-   usage tracking, and a dashboard ([evaluations](docs/evaluations.md), [workflows](docs/workflows.md)).
+You have an agent. It wants `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, and you don't have one. Put
+`nokey run` in front:
 
 ```
-Claude Desktop (Code tab) ──MCP over stdio──▶ companion-mcp ──HTTP + local token──▶ gateway  127.0.0.1:8765
-                                                                                     ├─ datasets, runs, experiments, traces, audit
-Your agent (any language) ──OpenAI / Anthropic API format──────────────────────────▶ ├─ session model bridge  (/v1/...)
-                                                                                     ├─ agent runner (one process per item)
-Dashboard  127.0.0.1:3765 ──server-side, local token───────────────────────────────▶ └─ optional providers: Anthropic API,
-                                                                                        OpenAI, Gemini, OpenRouter, Ollama, custom
+nokey run python my_agent.py
 ```
 
-## Quick start
+Your agent runs unchanged, and the Claude Code session you're already signed in to answers its model
+calls, including tool calls. It works with the OpenAI and Anthropic Python SDKs, and most frameworks built on
+them.
 
-Needs Python 3.11+, [uv](https://docs.astral.sh/uv/), and, for the dashboard, Node 20+ with pnpm.
+It's for building and testing your own agents on your own machine. It runs on your Claude plan, so it isn't
+free, unlimited or meant for production.
+
+## Get started
+
+You need [uv](https://docs.astral.sh/uv/), Git, and Claude Desktop with the Code tab, signed in.
+
+**1. Install**
 
 ```powershell
-cd D:\Projects\claude-companion
+git clone https://github.com/Ujjwaljain16/nokey-agents.git
+```
+
+```powershell
+cd nokey-agents
+```
+
+```powershell
 uv sync
 ```
 
-1. In Claude Desktop, open the **Code** tab and start a session in this folder.
-2. Claude Code finds [.mcp.json](.mcp.json) and asks once whether to allow the `companion` server. Allow it.
-3. Ask Claude: *"Run inspect_system_health."* The gateway starts automatically.
-
-Then try:
-
-- `/serve-agent`, and in a terminal: `uv run python examples/agents/trip_agent.py`
-- *"Run the agent `rules` over a capitals dataset with exact_match and tool_success, variants v1 and
-  v2-buggy (config buggy=true), then compare them"* (copy [examples/agents.toml](examples/agents.toml) to
-  `%USERPROFILE%\.claude-companion\agents.toml` first)
-- *"Create a dataset of 10 arithmetic questions and evaluate it with provider session and exact_match"*
-
-Dashboard (optional):
-
 ```powershell
-cd dashboard; pnpm install; pnpm build; pnpm start
+uv tool install --editable .
 ```
 
-Open http://127.0.0.1:3765.
+```powershell
+nokey setup
+```
 
-Full walkthrough: [docs/getting-started.md](docs/getting-started.md).
+**2. Let Claude answer.** In Claude Desktop, open the **Code** tab in this folder, allow the `companion`
+server when asked, and type:
 
-## Which backend when
+```
+/serve-agent
+```
 
-| You want to... | Use | Why |
-|---|---|---|
-| Build or debug an agent, step by step | `claude-session` + `/serve-agent` | No setup; you see every call in the chat |
-| Run a small eval with independent answers | `claude-session` + `/serve-agent-parallel` | One fresh helper per call, several at once; no login |
-| Run long, large or unattended evals on your subscription | `claude-headless` | No human in the loop, parallel, real token counts; needs `claude setup-token` once |
-| Ship something other people use, or run CI | a provider API key | The subscription paths are for your personal use only |
-| Run free bulk jobs offline | Ollama | Local GPU, no account |
+**3. Run an agent**, in a terminal:
 
-Full comparison, setup steps and caveats (billing, the token login, emulated tool calling):
-[docs/model-backends.md](docs/model-backends.md).
+```powershell
+nokey run uv run --no-sync python examples/agents/trip_agent.py
+```
 
-## Important limits
+You'll see each model call arrive in the chat and get answered. Then try your own agent, from any folder.
 
-- **The session paths are a chat in the loop.** Claude Code doesn't support MCP sampling, and this
-  project never extracts or forwards credentials, so `claude-session` calls are answered by Claude in
-  your chat: a few seconds each, and a session has to keep serving. Their token counts are estimates.
-- **The headless path uses Claude Code's documented non-interactive mode** on a token from
-  `claude setup-token`. Anthropic bills `claude -p` on subscriptions separately from chat usage. It's
-  for your own use; don't share your subscription through it.
-  Details: [docs/model-backends.md](docs/model-backends.md), [docs/desktop-integration.md](docs/desktop-integration.md).
-- **Public benchmarks (SWE-bench, WebArena, GAIA, ...) are not included.** Add one as a dataset plus
-  scorer when you need it.
+Stuck? `nokey doctor` checks everything and prints the fix. The [quickstart](docs/quickstart.md) has the
+same steps with more detail.
 
-## Documentation
+## How it works
 
-| Guide | What it covers |
+```
+your agent ──normal OpenAI / Anthropic request──▶ gateway on 127.0.0.1 ──▶ Claude in your Code session
+           ◀────────normal API response────────── gateway              ◀── its answer or tool calls
+```
+
+`nokey run` starts a small local gateway and sets the SDKs' base URL and key for that one process. The
+gateway holds each request until Claude, in your chat, answers it through MCP.
+
+It never reads, copies or forwards your Claude login. There is no hidden API: Claude answers in a chat you
+can watch.
+
+## What works
+
+| | |
 |---|---|
-| [Getting started](docs/getting-started.md) | Install, connect Claude Desktop, first evaluation, dashboard, provider keys |
-| [Model backends](docs/model-backends.md) | Session vs parallel helpers vs headless vs API keys: what, when, why, how |
-| [Session model bridge](docs/session-bridge.md) | The bridge endpoints, wire formats and what's supported |
-| [Agent runner](docs/agent-runner.md) | Register an agent, the task/result contract, metrics, variants, reports |
-| [Evaluations](docs/evaluations.md) | Datasets, scorers, judges, comparisons, experiments |
-| [Workflows](docs/workflows.md) | The LangGraph `draft_review` workflow and human approval |
-| [MCP tools](docs/mcp-tools.md) | All 24 tools Claude can call |
-| [HTTP API](docs/http-api.md) | Gateway endpoints |
-| [Configuration](docs/configuration.md) | Every setting, the data folder, Postgres, tracing |
-| [Security](docs/security.md) | Threat model and protections |
-| [Architecture](docs/architecture.md) | Components, data model, how executions flow |
-| [Troubleshooting](docs/troubleshooting.md) | Problems seen so far and fixes |
-| [Desktop integration](docs/desktop-integration.md) | What the Desktop integration supports and what it doesn't |
+| OpenAI Chat Completions and Anthropic Messages | Yes, in any language |
+| Tool calls, several at once, forced tool choice | Yes; arguments are checked against your schema |
+| Streaming | Yes, but the whole answer arrives at once |
+| Structured output | Claude follows it; the gateway doesn't check it |
+| Images, audio, embeddings, the OpenAI Responses API | No |
+| Speed | Seconds per call. With parallel helpers, typically 17 s |
+| Size | Up to 200,000 characters per request |
+
+Details: [what's supported](docs/session-bridge.md#whats-supported).
+
+If your code sets its own `base_url` or `api_key`, change those two lines instead: see
+[connect an agent](docs/session-bridge.md#connect-an-agent).
+
+## Which way to run it
+
+| You want to | Use |
+|---|---|
+| Build or debug an agent and watch every call | `/serve-agent` |
+| Get independent answers, or several at once | `/serve-agent-parallel` |
+| Run unattended on your Claude plan | model `claude-headless`, after one `claude setup-token` |
+| Ship to other people, run CI, or go to production | **A real API key.** Your agent's code stays the same |
+| Run bulk jobs for free, offline | Ollama |
+
+Trade-offs, billing and setup: [model backends](docs/model-backends.md).
+
+## Before you rely on it
+
+- **It uses your plan.** It stops at 1,000 requests a day, 30 a minute and 8 at once, so a looping agent
+  can't burn through it. [Change the limits](docs/configuration.md#usage-limits).
+- **Requests are untrusted text.** For agents you didn't write, use `/serve-agent-parallel`: its helpers
+  can't touch your files or shell. [Why this matters](docs/security.md#serving-agents-you-dont-fully-trust).
+- **Prompts are stored on your machine** until you delete them, or for as long as you choose.
+  [What is stored](docs/security.md#what-is-stored-and-for-how-long).
+- **Personal use only.** Don't share your plan or build a product on it. Check that your use fits
+  Anthropic's current terms.
+
+## Also included
+
+- **[Agent evaluations](docs/agent-runner.md):** run your agent over a dataset, score its answers and tool
+  use, compare versions, and see why items failed.
+- **[Datasets, scorers and judges](docs/evaluations.md):** 11 built-in scorers, plus Claude or any provider as
+  a judge.
+- **[Workflows](docs/workflows.md):** a LangGraph example with human approval.
+- **Dashboard:** runs, traces, usage and approvals at `http://127.0.0.1:3765`
+  ([setup](docs/getting-started.md#6-dashboard)).
+- **[27 MCP tools](docs/mcp-tools.md)**, so you can ask Claude to do any of this in the chat.
+
+## Docs
+
+**Start:** [Quickstart](docs/quickstart.md) · [Getting started](docs/getting-started.md) ·
+[Troubleshooting](docs/troubleshooting.md)
+
+**Run agents:** [Model backends](docs/model-backends.md) · [Session bridge](docs/session-bridge.md) ·
+[Agent runner](docs/agent-runner.md) · [Evaluations](docs/evaluations.md) · [Workflows](docs/workflows.md)
+
+**Reference:** [Configuration](docs/configuration.md) · [MCP tools](docs/mcp-tools.md) ·
+[HTTP API](docs/http-api.md) · [Security](docs/security.md) · [Architecture](docs/architecture.md) ·
+[Desktop integration](docs/desktop-integration.md)
 
 ## Development
 
 ```powershell
-uv run pytest -q
+uv run --no-sync python -m pytest -q
 ```
 
 ```powershell
-cd dashboard; pnpm test; pnpm lint; pnpm build
+cd dashboard; pnpm install; pnpm test; pnpm lint; pnpm build
 ```
 
-The Python suite (62 tests) includes MCP contract tests that start the real stdio server as a
-subprocess, bridge tests using the real OpenAI and Anthropic SDKs, and agent-runner tests that run
-Python and TypeScript agent processes, including checks that timeouts and cancels kill them.
+The tests use the real OpenAI and Anthropic SDKs, a real MCP server process and real agent processes.
 
-Layout: `src/companion/` (gateway, MCP server, bridge, runner), `sdk/` (agent helpers),
-`examples/agents/` (example agents), `dashboard/` (Next.js), `tests/`, `docs/`.
+| Folder | What's in it |
+|---|---|
+| `src/companion/` | Gateway, MCP server, bridge, agent runner, the `nokey` command |
+| `examples/agents/` | Sample agents |
+| `sdk/` | Python and TypeScript helpers for evaluated agents |
+| `dashboard/` | Next.js dashboard |
+
+NoKey Agents is an independent project. It isn't made or endorsed by Anthropic.
+
+## License
+
+[MIT](LICENSE)
