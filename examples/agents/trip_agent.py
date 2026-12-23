@@ -5,7 +5,7 @@ OpenAI-compatible. Pointed at the companion gateway with model
 "claude-session", its model calls are answered by the Claude session in the
 Code tab (which must be serving: ask Claude to "serve my agent's model requests").
 
-    uv run python examples/agents/trip_agent.py "How far is Paris from Berlin, and what is that in miles?"
+    nokey run uv run --no-sync python examples/agents/trip_agent.py "How far is Paris from Berlin, and what is that in miles?"
 """
 
 from __future__ import annotations

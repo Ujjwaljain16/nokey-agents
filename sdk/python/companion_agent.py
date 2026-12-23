@@ -1,4 +1,4 @@
-"""Helper for agents run by the claude-companion agent runner.
+"""Helper for agents run by the nokey-agents agent runner.
 
 Standalone and dependency-free: copy it next to your agent or add this folder
 to sys.path. The runner starts your command once per dataset item and talks

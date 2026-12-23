@@ -42,7 +42,7 @@ Tools for the user's local AI gateway (evaluations, datasets, experiments, agent
   replying exactly as that agent's model would (plain content and/or tool calls from the offered tools).
 """
 
-server = MCPServer(name="claude-companion", version=__version__, instructions=INSTRUCTIONS)
+server = MCPServer(name="nokey-agents", version=__version__, instructions=INSTRUCTIONS)
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
@@ -93,7 +93,7 @@ async def _wait_or_stop_hung(s: Settings) -> bool:
         if await _gateway_up():
             return True
         raise ToolError(f"port {s.port} is in use but nothing answers there, and it can't be confirmed as this gateway, so it "
-                        "was left alone; run `companion doctor`")
+                        "was left alone; run `nokey doctor`")
     print(f"stopped hung gateway process {before['pid']}", file=sys.stderr)
     return False
 

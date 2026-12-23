@@ -1,8 +1,10 @@
 [project]
-name = "claude-companion"
+name = "nokey-agents"
 version = "0.1.0"
-description = "Local AI gateway with an MCP server for the Claude Desktop Code tab"
+description = "Build AI agents with the Claude Code you already have. No API key."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",

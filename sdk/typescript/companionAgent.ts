@@ -1,4 +1,4 @@
-// Helper for TypeScript/JavaScript agents run by the claude-companion agent runner.
+// Helper for TypeScript/JavaScript agents run by the nokey-agents agent runner.
 // Dependency-free; same file contract as sdk/python/companion_agent.py.
 //
 //   import { run, openaiSettings } from "./companionAgent.ts";

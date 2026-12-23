@@ -4,7 +4,7 @@ import { Nav } from "@/components/nav";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Claude Companion",
+  title: "NoKey Agents",
   description: "Local AI gateway dashboard",
 };
 

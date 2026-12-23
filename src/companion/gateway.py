@@ -120,7 +120,7 @@ def create_app(settings: Settings | None = None, registry: ProviderRegistry | No
                 await flush_spans(sessions)
                 await engine.dispose()
 
-    app = FastAPI(title="Claude Companion Gateway", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="NoKey Agents Gateway", version=__version__, lifespan=lifespan)
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -474,7 +474,7 @@ def main() -> None:
         raise SystemExit(f"refusing to bind {settings.host}; set COMPANION_ALLOW_NON_LOCAL_BIND=true if you really mean it")
     # Startup marks unfinished jobs as failed, so a second gateway must stop before it touches the database.
     if process.port_open(settings.port, settings.host if settings.host in LOCAL_HOSTS else "127.0.0.1"):
-        raise SystemExit(f"port {settings.port} is already in use, probably by a running gateway; `companion doctor` tells you")
+        raise SystemExit(f"port {settings.port} is already in use, probably by a running gateway; `nokey doctor` tells you")
 
     class Server(uvicorn.Server):
         async def startup(self, sockets=None) -> None:

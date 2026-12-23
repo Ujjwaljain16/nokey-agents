@@ -7,7 +7,7 @@ make the gateway execute an arbitrary command.
 
     [agents.trip]
     command = ["uv", "run", "--no-sync", "python", "examples/agents/trip_agent_runner.py"]
-    cwd = "D:/Projects/claude-companion"
+    cwd = "D:/Projects/nokey-agents"
     timeout_s = 600
     description = "Travel agent, OpenAI SDK"
     env = { AGENT_MODEL = "claude-session" }

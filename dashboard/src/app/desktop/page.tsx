@@ -62,7 +62,7 @@ export default async function DesktopPage() {
       <Card className="mt-6">
         <CardTitle>Setup</CardTitle>
         <ol className="list-decimal space-y-2 pl-5 text-sm text-fg">
-          <li>In Claude Desktop, open the Code tab and start a session in the <Code>claude-companion</Code> folder.</li>
+          <li>In Claude Desktop, open the Code tab and start a session in the <Code>nokey-agents</Code> folder.</li>
           <li>Claude Code reads the project&apos;s <Code>.mcp.json</Code> and asks once whether to allow the <Code>companion</Code> server. Approve it.</li>
           <li>Ask Claude to run <Code>inspect_system_health</Code>. The gateway starts automatically if it is not already running.</li>
         </ol>

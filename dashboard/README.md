@@ -1,4 +1,4 @@
-# Claude Companion dashboard
+# NoKey Agents dashboard
 
 Next.js 16 app (server components, server actions, Tailwind 4) for the local gateway. It reads the
 gateway token from `~/.claude-companion/gateway.token` on the server; the browser never sees it.

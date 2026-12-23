@@ -25,7 +25,7 @@ export function Nav() {
   return (
     <nav className="sticky top-0 flex h-screen w-56 shrink-0 flex-col border-r border-line bg-card px-3 py-5">
       <div className="mb-6 px-2">
-        <div className="text-sm font-semibold text-fg">Claude Companion</div>
+        <div className="text-sm font-semibold text-fg">NoKey Agents</div>
         <div className="text-xs text-muted">local AI gateway</div>
       </div>
       <ul className="space-y-0.5">
