@@ -775,6 +775,14 @@ def make_router(token: str, core_of) -> APIRouter:
             {"id": HEADLESS_MODEL, "object": "model", "owned_by": "claude-code", "type": "model",
              "display_name": "Claude via headless `claude -p` (append /<model> to pick one)"}]}
 
+    @router.api_route("/v1/{path:path}", methods=["GET", "POST"])
+    async def unsupported(path: str):
+        hint = {"responses": "The Responses API isn't supported; use Chat Completions. In the OpenAI Agents SDK, call "
+                             "set_default_openai_api('chat_completions')",
+                "embeddings": "Claude has no embeddings; use a local model such as sentence-transformers or Ollama",
+                "messages/count_tokens": "Token counting isn't supported"}.get(path.rstrip("/"), f"/v1/{path} isn't supported")
+        raise HTTPException(404, f"{hint}. Supported: /v1/chat/completions, /v1/messages, /v1/models")
+
     @router.get("/api/bridge/backends")
     async def backends(request: Request, authorization: str = Header(default="")):
         check(authorization, "")
