@@ -42,6 +42,18 @@ if mode == "not_logged_in":
 if mode == "bad" or (mode == "bad_once" and not list(log_dir.glob("call-*.json"))):
     out({"content": "", "tool_calls": [{"name": "rm_rf", "arguments": {}}]})
 
+if mode == "slow_text":
+    # The lines `--output-format stream-json --include-partial-messages` prints.
+    assert "--include-partial-messages" in args and "--json-schema" not in args
+    print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
+    for piece in ("Once ", "upon ", "a time."):
+        print(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                                                            "delta": {"type": "text_delta", "text": piece}}}), flush=True)
+        time.sleep(0.25)
+    print(json.dumps({"type": "result", "is_error": False, "result": "Once upon a time.",
+                      "usage": {"input_tokens": 3, "output_tokens": 5}}), flush=True)
+    sys.exit(0)
+
 if "road_distance_km" in prompt:
     results = prompt.count("[tool result")
     if results == 0:

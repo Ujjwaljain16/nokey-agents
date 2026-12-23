@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,10 @@ instructions below. Reply only through the structured output:
 - "tool_calls": tools to call now, each {"name", "arguments"}; use only the listed tools and give
   arguments that match their JSON schema; [] when no tool is needed.
 Do not mention this wrapper."""
+
+PLAIN_INSTRUCTIONS = """You are the language model behind an API endpoint used by a software agent.
+Continue the conversation in the user message as the assistant would, following the agent's own
+instructions below. Write only the assistant's text. Do not mention this wrapper."""
 
 
 class HeadlessError(Exception):
@@ -120,14 +125,16 @@ class HeadlessBackend:
             env["CLAUDE_CODE_OAUTH_TOKEN"] = self.settings.claude_oauth_token.get_secret_value()
         return env
 
-    async def _run_once(self, req: dict, extra_note: str = "") -> dict:
+    async def _run_once(self, req: dict, extra_note: str = "", emit: Callable[[str], None] | None = None) -> dict:
         exe = self.command_prefix or ([find_claude(self.settings)] if find_claude(self.settings) else None)
         if not exe:
             raise HeadlessError("claude CLI not found; install Claude Code or set COMPANION_CLAUDE_BIN", 503)
         tool_names = [t["name"] for t in req.get("tools", [])]
-        system = INSTRUCTIONS + ("\n\nAgent instructions:\n" + req["system"] if req.get("system") else "")
-        args = [*exe, "-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
-                "--no-session-persistence", "--system-prompt", system, "--json-schema", json.dumps(reply_schema(tool_names))]
+        system = (PLAIN_INSTRUCTIONS if emit else INSTRUCTIONS) + ("\n\nAgent instructions:\n" + req["system"] if req.get("system") else "")
+        shape = (["--output-format", "stream-json", "--include-partial-messages", "--verbose"] if emit else
+                 ["--output-format", "json", "--json-schema", json.dumps(reply_schema(tool_names))])
+        args = [*exe, "-p", *shape, "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+                "--no-session-persistence", "--system-prompt", system]
         model = self.model_for(req.get("model"))
         if model:
             args += ["--model", model]
@@ -137,8 +144,9 @@ class HeadlessBackend:
         proc = await asyncio.create_subprocess_exec(*args, cwd=self.workdir, env=self._env(), stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                                     start_new_session=sys.platform != "win32")
+        prompt = (render_prompt(req) + extra_note).encode("utf-8")
         try:
-            out, err = await asyncio.wait_for(proc.communicate((render_prompt(req) + extra_note).encode("utf-8")),
+            out, err = await asyncio.wait_for(_stream_text(proc, prompt, emit) if emit else proc.communicate(prompt),
                                               self.settings.headless_timeout_s)
         except asyncio.TimeoutError:
             await _kill_tree(proc)
@@ -158,8 +166,18 @@ class HeadlessBackend:
             raise HeadlessError(f"claude -p error: {msg[:400]}")
         return data
 
-    async def answer(self, req: dict):
-        from companion.bridge import AnswerIn
+    async def answer(self, req: dict, emit: Callable[[str], None] | None = None):
+        """`emit` gets the text while it is being written; only for requests whose answer is plain text."""
+        from companion.bridge import check_answer
+        from companion.wire import AnswerIn
+
+        if emit:
+            async with self.sem:
+                data = await self._run_once(req, emit=emit)
+            text = str(data.get("result") or "")
+            if not text:
+                raise HeadlessError("claude -p gave an empty reply")
+            return AnswerIn(content=text), _usage(data)
 
         async with self.sem:
             note = ""
@@ -173,20 +191,44 @@ class HeadlessBackend:
                         reply = None
                 try:
                     ans = AnswerIn.model_validate(reply)
-                    offered = {t["name"] for t in req.get("tools", [])}
-                    unknown = [c.name for c in ans.tool_calls if c.name not in offered]
-                    if unknown:
-                        raise ValueError(f"unknown tools {unknown}")
-                    if not ans.content and not ans.tool_calls:
-                        raise ValueError("empty reply")
+                    check_answer(req, ans)
                     break
                 except (ValidationError, ValueError, TypeError) as e:
                     if attempt == 2:
                         raise HeadlessError(f"claude -p gave an unusable reply twice: {e}") from None
                     note = f"\n\nYour previous reply was rejected ({e}). Reply again following the schema exactly."
-        u = data.get("usage") or {}
-        cached = int(u.get("cache_read_input_tokens") or 0)
-        usage = {"input": int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0) + cached,
-                 "output": int(u.get("output_tokens") or 0), "cached": cached, "estimated": False,
-                 "api_equivalent_usd": data.get("total_cost_usd")}
-        return ans, usage
+        return ans, _usage(data)
+
+
+def _usage(data: dict) -> dict:
+    u = data.get("usage") or {}
+    cached = int(u.get("cache_read_input_tokens") or 0)
+    return {"input": int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0) + cached,
+            "output": int(u.get("output_tokens") or 0), "cached": cached, "estimated": False,
+            "api_equivalent_usd": data.get("total_cost_usd")}
+
+
+async def _stream_text(proc: asyncio.subprocess.Process, prompt: bytes, emit: Callable[[str], None]) -> tuple[bytes, bytes]:
+    """Passes text on as the CLI prints it. Returns the final result line, like `communicate` does."""
+    assert proc.stdin and proc.stdout and proc.stderr
+    errors = asyncio.create_task(proc.stderr.read())
+    proc.stdin.write(prompt)
+    await proc.stdin.drain()
+    proc.stdin.close()
+    result = buffer = b""
+    # Not readline: one event can be longer than its limit.
+    while chunk := await proc.stdout.read(65536):
+        *lines, buffer = (buffer + chunk).split(b"\n")
+        for line in lines:
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            event = data.get("event") or {}
+            delta = event.get("delta") or {}
+            if data.get("type") == "result":
+                result = line
+            elif event.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
+                emit(delta["text"])
+    await proc.wait()
+    return result or buffer, await errors

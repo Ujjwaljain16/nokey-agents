@@ -136,7 +136,7 @@ async def test_images_leave_a_visible_mark(gw, path, image):
     for content in ([{"type": "text", "text": "what is this?"}, image], [image]):
         call = await ask(gw, path, [{"role": "user", "content": content}])
         req = await claim(gw)
-        assert "[image omitted]" in req["messages"][0]["content"] and "AAAA" not in json.dumps(req)
+        assert "[image 1]" in req["messages"][0]["content"] and "AAAA" not in json.dumps(req)
         await answer(gw, req, content="I can't see it")
         await call
 

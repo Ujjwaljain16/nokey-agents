@@ -24,6 +24,7 @@ from companion.core import TERMINAL, Core, NotFound, PermissionDenied
 from companion.db import make_engine, migrate, sessionmaker
 from companion.models import AuditLog, Execution, McpClient, SessionTask, TraceSpan, UsageRecord, utcnow
 from companion.providers import ProviderError, ProviderRegistry
+from companion.runs import make_router as runs_router
 from companion.scorers import SCORERS
 from companion import process
 from companion.telemetry import flush_spans, setup_logging, setup_tracing, span_flush_loop
@@ -86,6 +87,24 @@ def detect_desktop() -> dict[str, Any]:
     return {"platform": system, "installed": bool(found), "locations": found}
 
 
+API_ERRORS = {400: "invalid_request_error", 401: "authentication_error", 404: "not_found_error", 413: "request_too_large",
+              422: "invalid_request_error", 429: "rate_limit_error", 529: "overloaded_error"}
+
+
+class RunPath:
+    """Turns /r/<run>/v1/... into /v1/... and remembers the run. A base URL is the one thing every
+    SDK in every language lets `nokey run` set, so that is where the run's id travels."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith("/r/"):
+            _, _, run_id, rest = [*scope["path"].split("/", 3), "", ""][:4]
+            scope = {**scope, "path": f"/{rest}", "raw_path": f"/{rest}".encode(), "nokey_run": run_id}
+        await self.app(scope, receive, send)
+
+
 def create_app(settings: Settings | None = None, registry: ProviderRegistry | None = None) -> FastAPI:
     settings = settings or get_settings()
     settings.ensure_home()
@@ -106,6 +125,7 @@ def create_app(settings: Settings | None = None, registry: ProviderRegistry | No
             app.state.core = core
             app.state.bridge = bridge.Bridge(core, settings.bridge_timeout_s, settings.bridge_claim_ttl_s)
             app.state.headless = headless.HeadlessBackend(settings)
+            app.state.runs = app.state.bridge.runs
             background = [asyncio.create_task(span_flush_loop(sessions))]
             if settings.bridge_retention_days is not None:
                 background.append(asyncio.create_task(app.state.bridge.scrub_loop()))
@@ -122,6 +142,8 @@ def create_app(settings: Settings | None = None, registry: ProviderRegistry | No
 
     app = FastAPI(title="NoKey Agents Gateway", version=__version__, lifespan=lifespan)
 
+    app.add_middleware(RunPath)
+
     @app.middleware("http")
     async def local_only(request: Request, call_next):
         # Blocks DNS-rebinding: a page on evil.example resolving to 127.0.0.1
@@ -129,6 +151,14 @@ def create_app(settings: Settings | None = None, registry: ProviderRegistry | No
         if not settings.allow_non_local_bind and _hostname(request.headers.get("host", "")) not in LOCAL_HOSTS:
             return JSONResponse({"detail": "host not allowed"}, status_code=403)
         return await call_next(request)
+
+    @app.exception_handler(HTTPException)
+    async def _http(request: Request, e: HTTPException):
+        body: dict = {"detail": e.detail}
+        if request.url.path.startswith("/v1/"):
+            # Where the OpenAI and Anthropic SDKs look for the reason they show to the developer.
+            body |= {"type": "error", "error": {"type": API_ERRORS.get(e.status_code, "api_error"), "message": str(e.detail)}}
+        return JSONResponse(body, status_code=e.status_code, headers=e.headers)
 
     @app.exception_handler(PermissionDenied)
     async def _perm(_, e: PermissionDenied):
@@ -157,6 +187,7 @@ def create_app(settings: Settings | None = None, registry: ProviderRegistry | No
 
     Actor = Depends(auth)
     app.include_router(bridge.make_router(token, core_of))
+    app.include_router(runs_router(lambda r: r.app.state.runs, bridge.check_answer, Actor))
 
     # health & system -----------------------------------------------------
     @app.get("/api/health")

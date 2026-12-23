@@ -202,6 +202,6 @@ def test_agent_gets_its_own_python_not_ours(settings, tmp_path, monkeypatch):
 
 def test_unsupported_endpoints_say_what_to_use(live_gateway):  # noqa: F811
     base = f"http://127.0.0.1:{live_gateway.port}/v1"
-    r = httpx.post(f"{base}/responses", json={})
-    assert r.status_code == 404 and "Chat Completions" in r.text
+    r = httpx.post(f"{base}/batches", json={})
+    assert r.status_code == 404 and "/v1/responses" in r.text
     assert "embeddings" in httpx.post(f"{base}/embeddings", json={}).text

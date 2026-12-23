@@ -1,8 +1,8 @@
 """Session model bridge.
 
-Gives agents under development an OpenAI-compatible (/v1/chat/completions)
-and Anthropic-compatible (/v1/messages) endpoint whose "model" is the Claude
-session in the Desktop Code tab. Each request is parked as a session task;
+Gives agents under development an OpenAI-compatible (/v1/chat/completions and
+/v1/responses) and Anthropic-compatible (/v1/messages) endpoint whose "model" is
+the Claude session in the Desktop Code tab. Each request is parked as a session task;
 Claude picks it up with the wait_for_model_request MCP tool and replies with
 answer_model_request, in the open, inside the user's normal conversation.
 Nothing here holds or forwards Claude credentials: the gateway never calls
@@ -20,7 +20,6 @@ import json
 import logging
 import math
 import time
-import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -28,16 +27,17 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema.validators import validator_for
-from pydantic import BaseModel, Field
 from referencing import Registry
 from sqlalchemy import func, select, update
 
 from companion.core import Core, NotFound
-from companion.headless import HeadlessBackend, HeadlessError
+from companion.headless import HeadlessError
 from companion.models import Execution, SessionTask, utcnow
+from companion.runs import Runs
 from companion.telemetry import tracer
+from companion.wire import (BRIDGE_MODEL, BUILD, EVENTS, AnswerIn, ResponseStore, ToolCallIn, conversation_after,
+                            normalize_anthropic, normalize_openai, normalize_responses, sse)
 
-BRIDGE_MODEL = "claude-session"
 HEADLESS_MODEL = "claude-headless"
 
 
@@ -54,169 +54,8 @@ MAX_PAYLOAD_CHARS = 200_000
 PART_CHARS = 24_000
 
 
-class ToolCallIn(BaseModel):
-    name: str = Field(max_length=200)
-    arguments: dict[str, Any] = Field(default_factory=dict)
-
-
-class AnswerIn(BaseModel):
-    content: str = Field(default="", max_length=200_000)
-    tool_calls: list[ToolCallIn] = Field(default_factory=list, max_length=32)
-
-
-# request normalisation ------------------------------------------------------
-
-def _text(content: Any) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    parts = []
-    for p in content:
-        if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"):
-            parts.append(p.get("text", ""))
-        elif isinstance(p, dict):
-            parts.append(_omitted(p.get("type")))
-    return "\n".join(parts)
-
-
-def _omitted(kind: Any) -> str:
-    """Leaves a visible mark, so the model can say it didn't get something instead of guessing."""
-    return f"[{'image' if kind in ('image_url', 'input_image') else kind or 'content'} omitted]"
-
-
-def normalize_openai(body: dict) -> dict:
-    system, messages = [], []
-    for m in body.get("messages", []):
-        role = m.get("role")
-        if role in ("system", "developer"):
-            system.append(_text(m.get("content")))
-        elif role == "tool":
-            messages.append({"role": "tool", "tool_call_id": m.get("tool_call_id"), "content": _text(m.get("content"))})
-        else:
-            out = {"role": role, "content": _text(m.get("content"))}
-            if m.get("tool_calls"):
-                out["tool_calls"] = [
-                    {"id": c.get("id"), "name": c["function"]["name"], "arguments": _loads(c["function"].get("arguments"))}
-                    for c in m["tool_calls"] if c.get("type", "function") == "function"
-                ]
-            messages.append(out)
-    tools = [{"name": t["function"]["name"], "description": t["function"].get("description", ""),
-              "parameters": t["function"].get("parameters", {})}
-             for t in body.get("tools") or [] if t.get("type", "function") == "function"]
-    return {"format": "openai", "model": body.get("model"), "system": "\n\n".join(system), "messages": messages,
-            "tools": tools, "tool_choice": body.get("tool_choice"),
-            "max_tokens": body.get("max_completion_tokens") or body.get("max_tokens"),
-            "response_format": body.get("response_format")}
-
-
-def normalize_anthropic(body: dict) -> dict:
-    system = body.get("system")
-    system = _text(system) if isinstance(system, list) else (system or "")
-    messages = []
-    for m in body.get("messages", []):
-        content = m.get("content")
-        if isinstance(content, str):
-            messages.append({"role": m["role"], "content": content})
-            continue
-        text, calls = [], []
-        for block in content or []:
-            kind = block.get("type")
-            if kind == "text":
-                text.append(block.get("text", ""))
-            elif kind == "tool_use":
-                calls.append({"id": block.get("id"), "name": block.get("name"), "arguments": block.get("input", {})})
-            elif kind == "tool_result":
-                messages.append({"role": "tool", "tool_call_id": block.get("tool_use_id"),
-                                 "content": _text(block.get("content")), "is_error": block.get("is_error", False)})
-            elif kind not in ("thinking", "redacted_thinking"):
-                text.append(_omitted(kind))
-        if text or calls:
-            out: dict[str, Any] = {"role": m["role"], "content": "\n".join(text)}
-            if calls:
-                out["tool_calls"] = calls
-            messages.append(out)
-    tools = [{"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
-             for t in body.get("tools") or [] if "name" in t and "input_schema" in t]
-    return {"format": "anthropic", "model": body.get("model"), "system": system, "messages": messages, "tools": tools,
-            "tool_choice": body.get("tool_choice"), "max_tokens": body.get("max_tokens")}
-
-
-def _loads(s: Any) -> Any:
-    if isinstance(s, dict):
-        return s
-    try:
-        return json.loads(s or "{}")
-    except json.JSONDecodeError:
-        return {"_raw": s}
-
-
 def _estimate_tokens(obj: Any) -> int:
     return max(1, len(json.dumps(obj, ensure_ascii=False)) // 4)
-
-
-# response building -------------------------------------------------------------
-
-def openai_response(req: dict, ans: AnswerIn, usage: dict) -> dict:
-    msg: dict[str, Any] = {"role": "assistant", "content": ans.content or None}
-    if ans.tool_calls:
-        msg["tool_calls"] = [{"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
-                              "function": {"name": c.name, "arguments": json.dumps(c.arguments)}} for c in ans.tool_calls]
-    return {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion", "created": int(time.time()),
-            "model": req.get("model") or BRIDGE_MODEL,
-            "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if ans.tool_calls else "stop"}],
-            "usage": {"prompt_tokens": usage["input"], "completion_tokens": usage["output"],
-                      "total_tokens": usage["input"] + usage["output"],
-                      "prompt_tokens_details": {"cached_tokens": usage.get("cached", 0)}}}
-
-
-def anthropic_response(req: dict, ans: AnswerIn, usage: dict) -> dict:
-    content: list[dict] = []
-    if ans.content:
-        content.append({"type": "text", "text": ans.content})
-    for c in ans.tool_calls:
-        content.append({"type": "tool_use", "id": f"toolu_{uuid.uuid4().hex[:24]}", "name": c.name, "input": c.arguments})
-    return {"id": f"msg_{uuid.uuid4().hex[:24]}", "type": "message", "role": "assistant",
-            "model": req.get("model") or BRIDGE_MODEL, "content": content,
-            "stop_reason": "tool_use" if ans.tool_calls else "end_turn", "stop_sequence": None,
-            "usage": {"input_tokens": usage["input"] - usage.get("cached", 0), "output_tokens": usage["output"],
-                      "cache_read_input_tokens": usage.get("cached", 0)}}
-
-
-def _sse(data: Any, event: str | None = None) -> str:
-    head = f"event: {event}\n" if event else ""
-    return f"{head}data: {json.dumps(data)}\n\n"
-
-
-def openai_stream_events(full: dict) -> list[str]:
-    msg = full["choices"][0]["message"]
-    base = {"id": full["id"], "object": "chat.completion.chunk", "created": full["created"], "model": full["model"]}
-    out = [_sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": msg["content"] or ""}, "finish_reason": None}]})]
-    for i, c in enumerate(msg.get("tool_calls") or []):
-        out.append(_sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": i, **c}]}, "finish_reason": None}]}))
-    out.append(_sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": full["choices"][0]["finish_reason"]}],
-                     "usage": full["usage"]}))
-    out.append("data: [DONE]\n\n")
-    return out
-
-
-def anthropic_stream_events(full: dict) -> list[str]:
-    start = {**full, "content": [], "stop_reason": None, "usage": {"input_tokens": full["usage"]["input_tokens"], "output_tokens": 0}}
-    out = [_sse({"type": "message_start", "message": start}, "message_start")]
-    for i, block in enumerate(full["content"]):
-        if block["type"] == "text":
-            out.append(_sse({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}, "content_block_start"))
-            out.append(_sse({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": block["text"]}}, "content_block_delta"))
-        else:
-            out.append(_sse({"type": "content_block_start", "index": i,
-                             "content_block": {"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}}, "content_block_start"))
-            out.append(_sse({"type": "content_block_delta", "index": i,
-                             "delta": {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}}, "content_block_delta"))
-        out.append(_sse({"type": "content_block_stop", "index": i}, "content_block_stop"))
-    out.append(_sse({"type": "message_delta", "delta": {"stop_reason": full["stop_reason"], "stop_sequence": None},
-                     "usage": {"output_tokens": full["usage"]["output_tokens"]}}, "message_delta"))
-    out.append(_sse({"type": "message_stop"}, "message_stop"))
-    return out
 
 
 # the bridge itself ---------------------------------------------------------------
@@ -233,6 +72,8 @@ class Bridge:
         self.recent: deque[float] = deque()
         self.day: tuple[str, int] | None = None
         self.day_lock = asyncio.Lock()
+        self.runs = Runs(core)
+        self.responses = ResponseStore()
 
     async def used_today(self) -> int:
         """Requests since local midnight, counted from the database once so a restart doesn't reset it."""
@@ -309,6 +150,7 @@ class Bridge:
         while True:
             try:
                 await self.scrub()
+                await self.runs.scrub()
             except Exception:
                 logging.getLogger(__name__).exception("failed to remove old request text")
             await asyncio.sleep(60)
@@ -320,9 +162,7 @@ class Bridge:
         old.set()
 
     async def submit(self, normalized: dict, agent: str, tag: str | None = None) -> tuple[str, str, asyncio.Future[AnswerIn]]:
-        size = len(json.dumps(normalized))
-        if size > MAX_PAYLOAD_CHARS:
-            raise HTTPException(413, f"request is {size} characters; the session bridge accepts up to {MAX_PAYLOAD_CHARS}")
+        check_size(normalized)
         ex = await self.core.create_execution("model_request", {"agent": agent, "format": normalized["format"],
                                                                  "model": normalized.get("model"), "tag": tag}, "api")
         task = await self.core.open_task(ex.id, "llm", {"source": "bridge", "agent": agent, "tag": tag, **normalized})
@@ -333,29 +173,18 @@ class Bridge:
         self._announce()
         return ex.id, task.id, fut
 
-    async def wait_result(self, execution_id: str, task_id: str, fut: asyncio.Future[AnswerIn], normalized: dict,
-                          disconnected=None) -> tuple[AnswerIn, dict]:
+    async def wait_result(self, execution_id: str, task_id: str, fut: asyncio.Future[AnswerIn],
+                          normalized: dict) -> tuple[AnswerIn, dict]:
         started = time.perf_counter()
         with tracer().start_as_current_span("bridge.model_request", attributes={
                 "companion.execution_id": execution_id, "gen_ai.system": BRIDGE_MODEL,
                 "gen_ai.request.model": normalized.get("model") or BRIDGE_MODEL}) as span:
             try:
-                deadline = time.monotonic() + self.timeout_s
-                # Servers do not cancel a plain request when its client hangs up, so
-                # check for that ourselves; otherwise Claude would answer a dead call.
-                while True:
-                    try:
-                        ans = await asyncio.wait_for(asyncio.shield(fut), 1.0)
-                        break
-                    except asyncio.TimeoutError:
-                        if time.monotonic() > deadline:
-                            raise
-                        if disconnected is not None and await disconnected():
-                            raise asyncio.CancelledError from None
-            except (asyncio.TimeoutError, asyncio.CancelledError):
+                ans = await asyncio.wait_for(asyncio.shield(fut), self.timeout_s)
+            except (asyncio.TimeoutError, asyncio.CancelledError) as e:
                 fut.cancel()
-                await self._expire(task_id, execution_id, "no answer from the Claude session in time"
-                                   if time.monotonic() > started + self.timeout_s else "caller disconnected")
+                await self._expire(task_id, execution_id, "caller disconnected" if isinstance(e, asyncio.CancelledError)
+                                   else "no answer from the Claude session in time")
                 raise
             finally:
                 self.waiters.pop(task_id, None)
@@ -495,18 +324,7 @@ class Bridge:
                         "tool_calls": [c.name for c in ans.tool_calls]}
             if task.status not in ("open", "claimed"):
                 raise closed(task)
-            known = {t["name"] for t in task.payload.get("tools", [])}
-            unknown = [c.name for c in ans.tool_calls if c.name not in known]
-            if unknown:
-                raise ValueError(f"tool(s) {unknown} are not offered in this request; offered: {sorted(known)}")
-            if not ans.content and not ans.tool_calls:
-                raise ValueError("give content, tool_calls, or both")
-            wrong = choice_problem(task.payload.get("tool_choice"), task.payload.get("tools", []), ans.tool_calls)
-            if wrong:
-                raise ValueError(f"tool_choice: nothing was delivered; {wrong}. Answer again")
-            problems = argument_problems(task.payload.get("tools", []), ans.tool_calls)
-            if problems:
-                raise ValueError("invalid_arguments: nothing was delivered; fix these and answer again: " + "; ".join(problems))
+            check_answer(task.payload, ans)
             fut = self.waiters.get(task_id)
             if fut is None or fut.done():
                 task.status, task.resolved_at = "expired", utcnow()
@@ -516,6 +334,48 @@ class Bridge:
             await s.commit()
         fut.set_result(ans)
         return {"request_id": task_id, "delivered": True, "tool_calls": [c.name for c in ans.tool_calls]}
+
+
+def check_size(normalized: dict) -> None:
+    size = len(json.dumps({k: v for k, v in normalized.items() if k != "images"}))
+    if size > MAX_PAYLOAD_CHARS:
+        raise HTTPException(413, f"request is {size} characters; the bridge accepts up to {MAX_PAYLOAD_CHARS}")
+
+
+def check_answer(req: dict, ans: AnswerIn) -> None:
+    """Raises ValueError for an answer that this request doesn't allow."""
+    tools = req.get("tools") or []
+    known = {t["name"] for t in tools}
+    unknown = [c.name for c in ans.tool_calls if c.name not in known]
+    if unknown:
+        raise ValueError(f"tool(s) {unknown} are not offered in this request; offered: {sorted(known)}")
+    if not ans.content and not ans.tool_calls:
+        raise ValueError("give content, tool_calls, or both")
+    wrong = choice_problem(req.get("tool_choice"), tools, ans.tool_calls)
+    if wrong:
+        raise ValueError(f"tool_choice: nothing was delivered; {wrong}. Answer again")
+    problems = argument_problems(tools, ans.tool_calls)
+    if problems:
+        raise ValueError("invalid_arguments: nothing was delivered; fix these and answer again: " + "; ".join(problems))
+    bad = None if ans.tool_calls else json_problem(req.get("response_format"), ans.content)
+    if bad:
+        raise ValueError(f"invalid_json: nothing was delivered; {bad}. Answer again with only that JSON as the content")
+
+
+def json_problem(response_format: Any, content: str) -> str | None:
+    """Checks text against the JSON output the agent asked for."""
+    kind = (response_format or {}).get("type")
+    if kind not in ("json_object", "json_schema"):
+        return None
+    try:
+        data = json.loads(content)
+    except ValueError as e:
+        fenced = " (leave out the ``` fence)" if content.lstrip().startswith("```") else ""
+        return f"the agent asked for JSON and the content isn't valid JSON{fenced}: {e}"
+    if kind == "json_object":
+        return None if isinstance(data, dict) else "the agent asked for a JSON object"
+    schema = (response_format.get("json_schema") or {}).get("schema")
+    return "; ".join(schema_problems(schema, data, "content")) or None
 
 
 def choice_problem(choice: Any, tools: list[dict], calls: list[ToolCallIn]) -> str | None:
@@ -536,20 +396,20 @@ def choice_problem(choice: Any, tools: list[dict], calls: list[ToolCallIn]) -> s
 
 def argument_problems(tools: list[dict], calls: list[ToolCallIn], limit: int = 5) -> list[str]:
     schemas = {t["name"]: t.get("parameters") for t in tools}
-    out: list[str] = []
-    for c in calls:
-        schema = schemas.get(c.name)
-        if not isinstance(schema, dict) or not schema:
-            continue
-        try:
-            # The empty registry keeps a $ref in an agent's schema from triggering a network fetch.
-            errors = list(validator_for(schema)(schema, registry=Registry()).iter_errors(c.arguments))
-        except Exception:  # the agent's own schema is broken; that is not the answer's fault
-            continue
-        # Long messages start with the whole offending value, so name the broken rule instead.
-        out += [f"{c.name}{e.json_path[1:]}: " + (e.message if len(e.message) <= 200 else
-                f"breaks {e.validator} {json.dumps(e.validator_value)[:200]}") for e in errors]
-    return out[:limit]
+    return [p for c in calls for p in schema_problems(schemas.get(c.name), c.arguments, c.name)][:limit]
+
+
+def schema_problems(schema: Any, value: Any, name: str, limit: int = 5) -> list[str]:
+    if not isinstance(schema, dict) or not schema:
+        return []
+    try:
+        # The empty registry keeps a $ref in an agent's schema from triggering a network fetch.
+        errors = list(validator_for(schema)(schema, registry=Registry()).iter_errors(value))
+    except Exception:  # the agent's own schema is broken; that is not the answer's fault
+        return []
+    # Long messages start with the whole offending value, so name the broken rule instead.
+    return [f"{name}{e.json_path[1:]}: " + (e.message if len(e.message) <= 200 else
+            f"breaks {e.validator} {json.dumps(e.validator_value)[:200]}") for e in errors[:limit]]
 
 
 def _age_s(at: datetime) -> float:
@@ -591,7 +451,7 @@ def view_in_parts(task: SessionTask) -> dict:
     v = view(task)
     if first["parts"] == 1:
         return {**v, "truncated": False, "size_chars": first["size_chars"]}
-    return {**{k: v[k] for k in ("request_id", "agent", "format", "model", "created_at")}, **first,
+    return {**{k: v[k] for k in ("request_id", "images", "agent", "format", "model", "created_at") if k in v}, **first,
             "instructions": f"This request is too large for one result. `text` is part 1 of {first['parts']} of its JSON. "
                             f"Call read_model_request for parts 2 to {first['parts']} and read all of them before "
                             "answering. " + v["instructions"]}
@@ -599,13 +459,15 @@ def view_in_parts(task: SessionTask) -> dict:
 
 def view(task: SessionTask) -> dict:
     p = task.payload
-    return {"request_id": task.id, "agent": p.get("agent"), "format": p.get("format"), "model": p.get("model"),
+    images = len(p.get("images") or [])
+    return {"request_id": task.id, **({"images": images} if images else {}), "agent": p.get("agent"), "format": p.get("format"), "model": p.get("model"),
             "system": p.get("system"), "messages": p.get("messages"), "tools": p.get("tools"),
             "tool_choice": p.get("tool_choice"), "max_tokens": p.get("max_tokens"),
             "response_format": p.get("response_format"), "created_at": task.created_at.isoformat(),
             "instructions": "You are acting as the model for this agent. Reply exactly as the model should: "
                             "answer_model_request with content and/or tool_calls (only tools listed here). "
-                            "Do not add commentary meant for the user."}
+                            "Do not add commentary meant for the user."
+                            + (f" It has {images} image(s): look at each with view_request_image before answering." if images else "")}
 
 
 def make_router(token: str, core_of) -> APIRouter:
@@ -620,151 +482,173 @@ def make_router(token: str, core_of) -> APIRouter:
         return request.app.state.bridge
 
     async def handle(request: Request, body: dict, fmt: str, agent: str, tag: str | None):
-        core = core_of(request)
+        core, b = core_of(request), bridge(request)
         core.require("execute", "api")
-        if not isinstance(body.get("messages"), list) or not body["messages"]:
-            raise HTTPException(400, "messages must be a non-empty list")
-        normalized = normalize_openai(body) if fmt == "openai" else normalize_anthropic(body)
+        if fmt == "responses":
+            normalized = normalize_responses(body, b.responses)
+        else:
+            normalized = normalize_openai(body) if fmt == "openai" else normalize_anthropic(body)
+        if not normalized["messages"]:
+            raise HTTPException(400, f"{'input' if fmt == 'responses' else 'messages'} must not be empty")
+        run_id = request.scope.get("nokey_run")
+        live = await b.runs.active(run_id) if run_id else None
+        if live:
+            agent = live.agent
+        step = await b.runs.begin(live, normalized) if live else None
+        try:
+            if step and step.saved:
+                produce = saved_answer(step.saved)
+            else:
+                await b.admit()
+                headless = backend_for(normalized.get("model"), core.settings.bridge_default_backend) == "headless"
+                produce = await (ask_headless if headless else ask_session)(request, normalized, agent, tag)
+        except HTTPException:
+            if step:
+                b.runs.undo(step)
+            raise
+
+        # Text may only go out early when nothing can still change or reject the answer.
+        plain = not (normalized["tools"] or normalized.get("response_format") or (live and (live.hold or live.faults)))
+
+        async def answer(emit=None) -> dict:
+            try:
+                ans, usage = await produce(emit if plain else None)
+                if step:
+                    ans = await b.runs.complete(step, ans)
+            except HTTPException as e:
+                if step:
+                    await b.runs.failed(step, str(e.detail))
+                raise
+            except asyncio.CancelledError:
+                if step:
+                    await b.runs.failed(step, "the agent hung up before the answer")
+                raise
+            return BUILD[fmt](normalized, ans, usage)
+
+        def remember(full: dict) -> dict:
+            if fmt == "responses" and body.get("store") is not False:
+                b.responses.put(full["id"], conversation_after(normalized, full), normalized.get("images") or [])
+            return full
+
+        if body.get("stream"):
+            return StreamingResponse(stream(fmt, normalized, answer, remember), media_type="text/event-stream")
+
+        # Servers do not cancel a plain request when its client hangs up, so listen for that;
+        # otherwise Claude would answer a dead call. The body is read, so the next message is the hang-up.
+        async def listen() -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        work, listener = asyncio.create_task(answer()), asyncio.create_task(listen())
+        try:
+            await asyncio.wait({work, listener}, return_when=asyncio.FIRST_COMPLETED)
+            if not work.done():
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+            if work.cancelled():
+                raise HTTPException(499, "client disconnected")
+            return JSONResponse(remember(work.result()))
+        finally:
+            listener.cancel()
+            if not work.done():
+                work.cancel()
+
+    async def stream(fmt: str, normalized: dict, answer, remember):
+        early: asyncio.Queue[str] = asyncio.Queue()
+        work = asyncio.create_task(answer(early.put_nowait))
+
+        async def texts():
+            while True:
+                get = asyncio.create_task(early.get())
+                done, _ = await asyncio.wait({work, get}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+                if get in done:
+                    yield get.result()
+                    continue
+                get.cancel()
+                if done:
+                    return
+                yield None
+
+        full: dict = {}
+
+        async def finish() -> dict:
+            full.update(await work)
+            return full
+
+        try:
+            async for chunk in EVENTS[fmt](normalized, texts(), finish):
+                yield chunk
+            remember(full)
+        except HTTPException as e:
+            yield sse({"type": "error", "error": {"type": "timeout" if e.status_code == 504 else "backend_error",
+                                                  "message": str(e.detail)}}, "error")
+        finally:
+            if not work.done():
+                work.cancel()
+
+    def saved_answer(ans: AnswerIn):
+        async def produce(emit) -> tuple[AnswerIn, dict]:
+            return ans, {"input": 0, "output": 0}
+        return produce
+
+    async def ask_session(request: Request, normalized: dict, agent: str, tag: str | None):
         b = bridge(request)
-        build = openai_response if fmt == "openai" else anthropic_response
-        await b.admit()
-        if backend_for(normalized.get("model"), core.settings.bridge_default_backend) == "headless":
-            return await handle_headless(request, core, normalized, build, fmt, agent, tag, bool(body.get("stream")))
         ex_id, task_id, fut = await b.submit(normalized, agent, tag)
 
-        if not body.get("stream"):
-            # The body is already read, so the next ASGI message is the disconnect.
-            async def listen() -> None:
-                while (await request.receive())["type"] != "http.disconnect":
-                    pass
-
-            listener = asyncio.create_task(listen())
-
-            async def gone() -> bool:
-                return listener.done()
-
+        async def produce(emit) -> tuple[AnswerIn, dict]:
             try:
-                ans, usage = await b.wait_result(ex_id, task_id, fut, normalized, gone)
-            except asyncio.CancelledError:
-                raise HTTPException(499, "client disconnected") from None
+                return await b.wait_result(ex_id, task_id, fut, normalized)
             except asyncio.TimeoutError:
                 raise HTTPException(504, "the Claude session did not answer in time; is it serving requests "
                                          "(wait_for_model_request)?") from None
-            finally:
-                listener.cancel()
-            return JSONResponse(build(normalized, ans, usage))
+        return produce
 
-        async def events():
-            waiter = asyncio.create_task(b.wait_result(ex_id, task_id, fut, normalized))
-            try:
-                while not waiter.done():
-                    done, _ = await asyncio.wait({waiter}, timeout=10)
-                    if not done:
-                        yield ": waiting for the Claude session\n\n"
-                ans, usage = waiter.result()
-            except asyncio.TimeoutError:
-                yield _sse({"type": "error", "error": {"type": "timeout", "message": "no answer from the Claude session"}}, "error")
-                return
-            finally:
-                if not waiter.done():
-                    waiter.cancel()
-            full = build(normalized, ans, usage)
-            for chunk in (openai_stream_events(full) if fmt == "openai" else anthropic_stream_events(full)):
-                yield chunk
-
-        return StreamingResponse(events(), media_type="text/event-stream")
-
-    async def handle_headless(request: Request, core: Core, normalized: dict, build, fmt: str, agent: str,
-                              tag: str | None, stream: bool):
-        backend: HeadlessBackend = request.app.state.headless
-        if len(json.dumps(normalized)) > MAX_PAYLOAD_CHARS:
-            raise HTTPException(413, f"request exceeds {MAX_PAYLOAD_CHARS} characters")
-        ex = await core.create_execution("model_request", {"agent": agent, "format": fmt, "backend": "headless",
+    async def ask_headless(request: Request, normalized: dict, agent: str, tag: str | None):
+        core, backend = core_of(request), request.app.state.headless
+        check_size(normalized)
+        if normalized.get("images"):
+            raise HTTPException(400, "claude-headless can't take images; use the model claude-session")
+        model = normalized.get("model") or HEADLESS_MODEL
+        ex = await core.create_execution("model_request", {"agent": agent, "format": normalized["format"], "backend": "headless",
                                                            "model": normalized.get("model"), "tag": tag}, "api")
         await core.set_status(ex.id, status="running", message="claude -p is answering")
-        started = time.perf_counter()
 
-        async def run():
-            with tracer().start_as_current_span("bridge.headless_request", attributes={
-                    "companion.execution_id": ex.id, "gen_ai.system": "claude-headless",
-                    "gen_ai.request.model": normalized.get("model") or "claude-headless"}) as span:
-                ans, usage = await backend.answer(normalized)
-                span.set_attribute("gen_ai.usage.input_tokens", usage["input"])
-                span.set_attribute("gen_ai.usage.output_tokens", usage["output"])
-                span.set_attribute("companion.tool_calls", len(ans.tool_calls))
-                return ans, usage
-
-        async def finish(ans, usage):
-            latency = round((time.perf_counter() - started) * 1000, 1)
-            await core.record_usage(provider="claude-headless", model=normalized.get("model") or "claude-headless",
-                                    source="bridge", execution_id=ex.id, input_tokens=usage["input"],
-                                    output_tokens=usage["output"], cost_usd=0.0, latency_ms=latency, tag=tag)
+        async def produce(emit) -> tuple[AnswerIn, dict]:
+            started = time.perf_counter()
+            try:
+                with tracer().start_as_current_span("bridge.headless_request", attributes={
+                        "companion.execution_id": ex.id, "gen_ai.system": HEADLESS_MODEL, "gen_ai.request.model": model}) as span:
+                    ans, usage = await backend.answer(normalized, emit)
+                    span.set_attribute("gen_ai.usage.input_tokens", usage["input"])
+                    span.set_attribute("gen_ai.usage.output_tokens", usage["output"])
+                    span.set_attribute("companion.tool_calls", len(ans.tool_calls))
+            except asyncio.CancelledError:
+                await core.set_status(ex.id, status="cancelled", message="caller disconnected")
+                raise
+            except HeadlessError as e:
+                await core.set_status(ex.id, status="failed", error=str(e)[:500])
+                await core.record_usage(provider=HEADLESS_MODEL, model=model, source="bridge", execution_id=ex.id, ok=False,
+                                        error=str(e)[:500], tag=tag)
+                raise HTTPException(e.status, str(e)) from None
+            await core.record_usage(provider=HEADLESS_MODEL, model=model, source="bridge", execution_id=ex.id,
+                                    input_tokens=usage["input"], output_tokens=usage["output"], cost_usd=0.0,
+                                    latency_ms=round((time.perf_counter() - started) * 1000, 1), tag=tag)
             await core.set_status(ex.id, status="succeeded", progress=1.0, message="answered",
                                   result={"tool_calls": [c.name for c in ans.tool_calls], "chars": len(ans.content),
-                                          "cached_tokens": usage["cached"],
-                                          "api_equivalent_usd": usage.get("api_equivalent_usd")})
+                                          "cached_tokens": usage["cached"], "api_equivalent_usd": usage.get("api_equivalent_usd")})
+            return ans, usage
+        return produce
 
-        async def fail(e: Exception):
-            await core.set_status(ex.id, status="failed", error=str(e)[:500])
-            await core.record_usage(provider="claude-headless", model=normalized.get("model") or "claude-headless",
-                                    source="bridge", execution_id=ex.id, ok=False, error=str(e)[:500], tag=tag)
+    def endpoint(path: str, fmt: str) -> None:
+        @router.post(path, name=fmt)
+        async def call(request: Request, authorization: str = Header(default=""), x_api_key: str = Header(default=""),
+                       x_agent_name: str = Header(default="agent"), x_companion_tag: str = Header(default="")):
+            check(authorization, x_api_key)
+            return await handle(request, await request.json(), fmt, x_agent_name[:80], x_companion_tag[:120] or None)
 
-        if not stream:
-            async def listen() -> None:
-                while (await request.receive())["type"] != "http.disconnect":
-                    pass
-
-            work, listener = asyncio.create_task(run()), asyncio.create_task(listen())
-            done, _ = await asyncio.wait({work, listener}, return_when=asyncio.FIRST_COMPLETED)
-            if work not in done:  # caller hung up: stop the CLI process too
-                work.cancel()
-                await asyncio.gather(work, return_exceptions=True)
-                await core.set_status(ex.id, status="cancelled", message="caller disconnected")
-                raise HTTPException(499, "client disconnected")
-            listener.cancel()
-            try:
-                ans, usage = work.result()
-            except HeadlessError as e:
-                await fail(e)
-                raise HTTPException(e.status, str(e)) from None
-            await finish(ans, usage)
-            return JSONResponse(build(normalized, ans, usage))
-
-        async def events():
-            work = asyncio.create_task(run())
-            try:
-                while not work.done():
-                    done, _ = await asyncio.wait({work}, timeout=10)
-                    if not done:
-                        yield ": claude -p is working\n\n"
-                ans, usage = work.result()
-            except HeadlessError as e:
-                await fail(e)
-                yield _sse({"type": "error", "error": {"type": "backend_error", "message": str(e)}}, "error")
-                return
-            finally:
-                if not work.done():
-                    work.cancel()
-            await finish(ans, usage)
-            full = build(normalized, ans, usage)
-            for chunk in (openai_stream_events(full) if fmt == "openai" else anthropic_stream_events(full)):
-                yield chunk
-
-        return StreamingResponse(events(), media_type="text/event-stream")
-
-    @router.post("/v1/chat/completions")
-    async def chat_completions(request: Request, authorization: str = Header(default=""), x_api_key: str = Header(default=""),
-                               x_agent_name: str = Header(default="agent"),
-                       x_companion_tag: str = Header(default="")):
-        check(authorization, x_api_key)
-        return await handle(request, await request.json(), "openai", x_agent_name[:80], x_companion_tag[:120] or None)
-
-    @router.post("/v1/messages")
-    async def messages(request: Request, authorization: str = Header(default=""), x_api_key: str = Header(default=""),
-                       x_agent_name: str = Header(default="agent"),
-                       x_companion_tag: str = Header(default="")):
-        check(authorization, x_api_key)
-        return await handle(request, await request.json(), "anthropic", x_agent_name[:80], x_companion_tag[:120] or None)
+    endpoint("/v1/chat/completions", "openai")
+    endpoint("/v1/responses", "responses")
+    endpoint("/v1/messages", "anthropic")
 
     @router.get("/v1/models")
     async def models(authorization: str = Header(default=""), x_api_key: str = Header(default="")):
@@ -777,11 +661,19 @@ def make_router(token: str, core_of) -> APIRouter:
 
     @router.api_route("/v1/{path:path}", methods=["GET", "POST"])
     async def unsupported(path: str):
-        hint = {"responses": "The Responses API isn't supported; use Chat Completions. In the OpenAI Agents SDK, call "
-                             "set_default_openai_api('chat_completions')",
-                "embeddings": "Claude has no embeddings; use a local model such as sentence-transformers or Ollama",
+        hint = {"embeddings": "Claude has no embeddings; use a local model such as sentence-transformers or Ollama",
                 "messages/count_tokens": "Token counting isn't supported"}.get(path.rstrip("/"), f"/v1/{path} isn't supported")
-        raise HTTPException(404, f"{hint}. Supported: /v1/chat/completions, /v1/messages, /v1/models")
+        raise HTTPException(404, f"{hint}. Supported: /v1/chat/completions, /v1/responses, /v1/messages, /v1/models")
+
+    @router.get("/api/bridge/{request_id}/images/{n}")
+    async def image(request_id: str, n: int, request: Request, authorization: str = Header(default="")):
+        check(authorization, "")
+        async with core_of(request).sessions() as s:
+            task = await s.get(SessionTask, request_id)
+        images = (task.payload.get("images") or []) if task is not None and task.kind == "llm" else []
+        if not 1 <= n <= len(images):
+            raise NotFound(f"model request {request_id} has {len(images)} image(s)")
+        return images[n - 1]
 
     @router.get("/api/bridge/backends")
     async def backends(request: Request, authorization: str = Header(default="")):
