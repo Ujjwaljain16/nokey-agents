@@ -44,9 +44,10 @@ def port_open(port: int, host: str = "127.0.0.1") -> bool:
 
 
 def command_line(pid: int) -> str:
+    # -ww: otherwise ps may cut a long command line at the terminal width, and a hung gateway goes unrecognised.
     cmd = (["powershell", "-NoProfile", "-NonInteractive", "-Command",
             f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"]
-           if sys.platform == "win32" else ["ps", "-o", "command=", "-p", str(int(pid))])
+           if sys.platform == "win32" else ["ps", "-ww", "-o", "command=", "-p", str(int(pid))])
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL).stdout.strip()
     except (OSError, subprocess.SubprocessError):
