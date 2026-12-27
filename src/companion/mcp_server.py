@@ -39,8 +39,8 @@ Tools for the user's local AI gateway (evaluations, datasets, experiments, agent
 - Human approvals in workflows belong to the user; do not submit approval tasks unless the user tells you their decision.
 - Session model bridge: the user's own agents can use you as their model by pointing an OpenAI- or
   Anthropic-compatible client at the gateway (base URL http://127.0.0.1:8765/v1, API key = gateway token).
-  When the user asks you to serve their agent, loop: wait_for_model_request, then answer_model_request,
-  replying exactly as that agent's model would (plain content and/or tool calls from the offered tools).
+  When the user asks you to serve their agent, loop: wait_for_model_request, then answer_model_request
+  with next_wait_seconds (it returns the next request), replying exactly as that agent's model would (plain content and/or tool calls from the offered tools).
 """
 
 server = MCPServer(name="nokey-agents", version=__version__, instructions=INSTRUCTIONS)
@@ -442,23 +442,9 @@ async def export_report(
             "format": "html" if compare_with else format}
 
 
-@server.tool(annotations=READ)
-async def wait_for_model_request(
-    ctx: Context,
-    wait_seconds: Annotated[int, Field(ge=0, le=55, description="How long to wait for the next request")] = 45,
-) -> dict[str, Any]:
-    """Session model bridge: claim the next model call from an agent pointed at the gateway's
-    /v1/chat/completions, /v1/responses or /v1/messages endpoint. You then act as that agent's
-    model and reply with answer_model_request. Each call claims a different request, so several helpers
-    can serve in parallel. Returns request=null if none arrived; call again to keep serving.
-    If it returns truncated=true, `text` is only part 1: read every other part with read_model_request
-    before answering. If it returns `images`, look at each with view_request_image first."""
-    await _ensure_gateway()
-    name, version, proto = _client_info(ctx)
+async def _next_request(wait_seconds: int, after: str | None) -> dict[str, Any]:
     try:
-        await _client().post("/api/mcp/heartbeat", json={"client_name": name, "client_version": version,
-                                                         "protocol_version": proto, "tool": "wait_for_model_request"})
-        r = await _client().get("/api/bridge/next", params={"wait": wait_seconds, "split": True},
+        r = await _client().get("/api/bridge/next", params={"wait": wait_seconds, "split": True, **({"after": after} if after else {})},
                                 timeout=wait_seconds + 15)
     except httpx.HTTPError as e:
         raise ToolError(f"gateway request failed: {e}") from None
@@ -468,13 +454,39 @@ async def wait_for_model_request(
 
 
 @server.tool(annotations=READ)
+async def wait_for_model_request(
+    ctx: Context,
+    wait_seconds: Annotated[int, Field(ge=0, le=55, description="How long to wait for the next request")] = 45,
+    after: Annotated[str | None, Field(max_length=32, description=(
+        "Id of the last request you answered in this same conversation, if you can still see it: a request that "
+        "continues it then comes back as only its new messages"))] = None,
+) -> dict[str, Any]:
+    """Session model bridge: claim the next model call from an agent pointed at the gateway's
+    /v1/chat/completions, /v1/responses or /v1/messages endpoint. You then act as that agent's
+    model and reply with answer_model_request. Each call claims a different request, so several helpers
+    can serve in parallel. Returns request=null if none arrived; call again to keep serving.
+    If it returns truncated=true, `text` is only part 1: read every other part with read_model_request
+    before answering. If it returns `images`, look at each with view_request_image first. If it returns
+    `continues`, it is that earlier request plus `new_messages` (look at the images in `new_images`)."""
+    await _ensure_gateway()
+    name, version, proto = _client_info(ctx)
+    try:
+        await _client().post("/api/mcp/heartbeat", json={"client_name": name, "client_version": version,
+                                                         "protocol_version": proto, "tool": "wait_for_model_request"})
+    except httpx.HTTPError as e:
+        raise ToolError(f"gateway request failed: {e}") from None
+    return await _next_request(wait_seconds, after)
+
+
+@server.tool(annotations=READ)
 async def read_model_request(
     ctx: Context,
     request_id: Annotated[str, Field(max_length=32)],
     part: Annotated[int, Field(ge=1, le=100)],
 ) -> dict[str, Any]:
     """Session model bridge: read one part of a claimed request that wait_for_model_request returned with
-    truncated=true. The `text` of all parts, joined in order, is the request's JSON. Also extends your claim."""
+    truncated=true. The `text` of all parts, joined in order, is the request's JSON. `images` is how many
+    images the whole request has. Also extends your claim."""
     return await _call(ctx, "read_model_request", "GET", f"/api/bridge/{request_id}/parts/{part}")
 
 
@@ -558,11 +570,20 @@ async def answer_model_request(
     content: Annotated[str, Field(max_length=200_000, description="Assistant text, as the model would write it")] = "",
     tool_calls: Annotated[list[dict[str, Any]], Field(max_length=32, description=(
         "Tool calls to make, each {name, arguments: {...}}; names must be among the request's tools"))] = [],  # noqa: B006
+    next_wait_seconds: Annotated[int, Field(ge=0, le=55, description=(
+        "Above 0: also wait this long for the next request and claim it, as wait_for_model_request does"))] = 0,
 ) -> dict[str, Any]:
     """Session model bridge: deliver your reply to one agent model request. The agent receives it as a
-    normal OpenAI/Anthropic API response."""
-    return await _call(ctx, "answer_model_request", "POST", f"/api/bridge/{request_id}/answer",
-                       json={"content": content, "tool_calls": tool_calls})
+    normal OpenAI/Anthropic API response. With next_wait_seconds, `request` is the next claimed request, or
+    null; if it continues the one you just answered, it holds only the new messages."""
+    out = await _call(ctx, "answer_model_request", "POST", f"/api/bridge/{request_id}/answer",
+                      json={"content": content, "tool_calls": tool_calls})
+    if next_wait_seconds:
+        try:
+            out |= await _next_request(next_wait_seconds, request_id)
+        except ToolError as e:  # the answer did arrive, so this must not look like a failed one
+            out |= {"request": None, "next_error": str(e)}
+    return out
 
 
 @server.tool(annotations=READ)

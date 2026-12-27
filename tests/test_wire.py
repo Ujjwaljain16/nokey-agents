@@ -13,6 +13,7 @@ import pytest
 from mcp.client.client import Client
 from pydantic import BaseModel
 
+from companion.headless import HeadlessBackend
 from tests.test_headless import calls, headless  # noqa: F401  (fixture)
 from tests.test_mcp_contract import live_gateway, stdio_params  # noqa: F401  (fixture)
 
@@ -141,11 +142,14 @@ async def test_headless_text_arrives_while_it_is_written(live_gateway, tmp_path,
     log.mkdir()
     monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
     monkeypatch.setenv("FAKE_CLAUDE_MODE", "slow_text")
-    fake = tmp_path / ("claude.cmd" if sys.platform == "win32" else "claude")
-    real = Path(__file__).parent / "fake_claude.py"
-    fake.write_text(f'@"{sys.executable}" "{real}" %*' if sys.platform == "win32" else f'#!/bin/sh\nexec "{sys.executable}" "{real}" "$@"\n')
-    fake.chmod(0o755)
-    monkeypatch.setattr("companion.headless.find_claude", lambda s: str(fake))
+    fake = [sys.executable, str(Path(__file__).parent / "fake_claude.py")]
+    run_once = HeadlessBackend._run_once
+
+    def run_fake(self, *args, **kwargs):
+        self.command_prefix = fake
+        return run_once(self, *args, **kwargs)
+
+    monkeypatch.setattr(HeadlessBackend, "_run_once", run_fake)
     base, token = f"http://127.0.0.1:{live_gateway.port}", live_gateway.gateway_token()
     loop = asyncio.get_running_loop()
     got: list[tuple[float, str]] = []

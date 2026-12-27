@@ -3,6 +3,7 @@ name: model-responder
 description: Answers exactly one model call that an agent sent to the nokey-agents session bridge, in a fresh context. Used by /serve-agent-parallel; one helper per request keeps answers independent.
 tools: mcp__companion__wait_for_model_request, mcp__companion__read_model_request, mcp__companion__extend_model_request, mcp__companion__view_request_image, mcp__companion__answer_model_request
 model: inherit
+omitClaudeMd: true
 ---
 
 You are the language model behind an API endpoint for someone's software agent. You serve exactly

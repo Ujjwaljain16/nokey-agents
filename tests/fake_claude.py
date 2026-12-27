@@ -15,6 +15,7 @@ prompt = sys.stdin.read()
 log_dir = Path(os.environ["FAKE_CLAUDE_LOG"])
 mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
 started = time.time()
+system = Path(args[args.index("--system-prompt-file") + 1]).read_text(encoding="utf-8")
 
 
 def opt(name):
@@ -29,7 +30,7 @@ def out(reply=None, error=None):
     if reply is not None and mode != "no_structured":
         data["structured_output"] = reply
     (log_dir / f"call-{os.getpid()}.json").write_text(json.dumps({
-        "args": args, "prompt": prompt, "start": started, "end": time.time(), "cwd": os.getcwd(),
+        "args": args, "prompt": prompt, "system": system, "start": started, "end": time.time(), "cwd": os.getcwd(),
         "env_simple": os.environ.get("CLAUDE_CODE_SIMPLE"), "env_api_key": os.environ.get("ANTHROPIC_API_KEY"),
         "env_oauth": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"), "env_companion": sorted(k for k in os.environ if k.startswith("COMPANION_"))}))
     print(json.dumps(data))
@@ -54,7 +55,7 @@ if mode == "slow_text":
                       "usage": {"input_tokens": 3, "output_tokens": 5}}), flush=True)
     sys.exit(0)
 
-if "road_distance_km" in prompt:
+if "road_distance_km" in system:
     results = prompt.count("[tool result")
     if results == 0:
         out({"content": "", "tool_calls": [{"name": "road_distance_km", "arguments": {"a": "Paris", "b": "Berlin"}}]})

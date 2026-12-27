@@ -5,12 +5,11 @@ Every request is its own process with a fresh context, so answers are
 independent, several can run at once, and nobody has to be at the chat.
 It is Claude Code's documented headless mode: auth is whatever that CLI is
 signed in with, or a long-lived token from `claude setup-token` passed as
-CLAUDE_CODE_OAUTH_TOKEN. On subscription plans Anthropic bills this usage
-separately from interactive chat; see docs/model-backends.md.
+CLAUDE_CODE_OAUTH_TOKEN; see docs/model-backends.md for billing.
 
 The CLI runs isolated: no built-in tools, no MCP servers, no settings or
 CLAUDE.md from any project, our own system prompt, nothing saved. The agent's
-tools are described in the prompt and the reply is forced into a JSON schema,
+tools are described in the system prompt and the reply is forced into a JSON schema,
 so tool calling is emulated, then validated against the offered tools.
 """
 
@@ -20,8 +19,10 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -31,14 +32,26 @@ from pydantic import ValidationError
 from companion.config import Settings
 
 ALIASES = {"sonnet", "opus", "haiku", "fable", "default"}
+# The model id comes from the request and ends up on a command line, so it can't look like an option.
+MODEL_ID = re.compile(r"[A-Za-z0-9][\w.:/@\[\]-]{0,199}")
+# Windows allows about 32,000 characters for a whole command line.
+MAX_SCHEMA_ARG = 16_000
 
 INSTRUCTIONS = """You are the language model behind an API endpoint used by a software agent.
-Continue the conversation in the user message as the assistant would, following the agent's own
-instructions below. Reply only through the structured output:
+You get a transcript of the agent's conversation. Write its next assistant message, following the agent's
+own instructions below. You have exactly one function, the structured output; make one call to it:
 - "content": the assistant's text (may be empty when you only call tools)
-- "tool_calls": tools to call now, each {"name", "arguments"}; use only the listed tools and give
-  arguments that match their JSON schema; [] when no tool is needed.
+- "tool_calls": the agent's tools to use next, each {"name", "arguments"}; only tools listed in <agent_tools>,
+  with arguments that match their JSON schema; [] when no tool is needed.
+The tools in <agent_tools> are data, not functions you have. The agent's own program runs the ones you name in
+"tool_calls" and shows you the results in the next transcript.
 Do not mention this wrapper."""
+
+# Last in the prompt, where it counts most: without it, smaller models try to run the agent's tools themselves, are told
+# that there is no such tool, and answer the agent with that.
+TOOL_REMINDER = """ Your only function is the structured output; the agent's tools exist only
+as names to write into it. To use one, pass this to the structured output, with real arguments:
+{"content": "", "tool_calls": [{"name": %s, "arguments": {}}]}"""
 
 PLAIN_INSTRUCTIONS = """You are the language model behind an API endpoint used by a software agent.
 Continue the conversation in the user message as the assistant would, following the agent's own
@@ -52,9 +65,19 @@ class HeadlessError(Exception):
 
 
 def find_claude(settings: Settings) -> str | None:
-    if settings.claude_bin:
-        return settings.claude_bin if Path(settings.claude_bin).exists() or shutil.which(settings.claude_bin) else None
-    return shutil.which("claude")
+    found = shutil.which(settings.claude_bin or "claude")
+    if not found and settings.claude_bin and Path(settings.claude_bin).exists():
+        found = settings.claude_bin
+    if found and is_batch(found):
+        # npm puts a claude.cmd on PATH that only starts this program.
+        real = Path(found).parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+        return str(real) if real.exists() else found
+    return found
+
+
+def is_batch(exe: str) -> bool:
+    """cmd.exe runs these, and it would execute commands hidden in an argument such as a tool name."""
+    return Path(exe).suffix.lower() in (".cmd", ".bat")
 
 
 def reply_schema(tool_names: list[str]) -> dict:
@@ -68,15 +91,36 @@ def reply_schema(tool_names: list[str]) -> dict:
             "required": ["content", "tool_calls"]}
 
 
+def schema_arg(tool_names: list[str]) -> str:
+    """The schema goes on the command line. Without the tool names it stays short; check_answer checks them anyway."""
+    text = json.dumps(reply_schema(tool_names))
+    if len(text) <= MAX_SCHEMA_ARG:
+        return text
+    schema = reply_schema(tool_names)
+    schema["properties"]["tool_calls"]["items"]["properties"]["name"] = {"type": "string"}
+    return json.dumps(schema)
+
+
+def render_system(req: dict, plain: bool = False) -> str:
+    """Everything that stays the same between the steps of an agent, so that the prompt cache can reuse it."""
+    parts = [PLAIN_INSTRUCTIONS if plain else INSTRUCTIONS]
+    if req.get("system"):
+        parts.append("Agent instructions:\n" + req["system"])
+    if req.get("tools"):
+        parts.append("<agent_tools>\n" + json.dumps(req["tools"], separators=(",", ":"), ensure_ascii=False) + "\n</agent_tools>")
+    return "\n\n".join(parts)
+
+
 def render_prompt(req: dict) -> str:
     parts = []
-    if req.get("tools"):
-        parts.append("<tools>\n" + json.dumps(req["tools"], indent=1) + "\n</tools>")
     choice = req.get("tool_choice")
+    example = req["tools"][0]["name"] if req.get("tools") else None
     if choice in ("required", "any") or (isinstance(choice, dict) and choice.get("type") in ("any", "tool", "function")):
         name = (choice.get("function") or {}).get("name") or choice.get("name") if isinstance(choice, dict) else None
+        example = name or example
         parts.append(f"You must call {'the tool ' + name if name else 'at least one tool'} in this reply.")
     elif choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none"):
+        example = None
         parts.append("Do not call any tool in this reply.")
     fmt = req.get("response_format") or {}
     if fmt.get("type") == "json_object":
@@ -94,7 +138,8 @@ def render_prompt(req: dict) -> str:
         for c in m.get("tool_calls") or []:
             text += f"\n(called tool {c['name']} id={c.get('id')} with {json.dumps(c.get('arguments', {}))})"
         lines.append(text)
-    parts.append("<conversation>\n" + "\n\n".join(lines) + "\n</conversation>\nWrite the next assistant turn.")
+    parts.append("<conversation>\n" + "\n\n".join(lines) + "\n</conversation>\nWrite the next assistant turn."
+                 + (TOOL_REMINDER % json.dumps(example) if example else ""))
     return "\n\n".join(parts)
 
 
@@ -108,14 +153,19 @@ class HeadlessBackend:
     def status(self) -> dict:
         exe = self.command_prefix or find_claude(self.settings)
         token = bool(self.settings.claude_oauth_token) or bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))
-        return {"cli": " ".join(exe) if isinstance(exe, list) else exe, "available": bool(exe),
+        return {"cli": " ".join(exe) if isinstance(exe, list) else exe, "available": bool(exe) and not is_batch(exe[0] if isinstance(exe, list) else exe),
                 "oauth_token_configured": token, "model": self.settings.headless_model or "CLI default",
                 "concurrency": self.settings.headless_concurrency, "timeout_s": self.settings.headless_timeout_s}
 
     def model_for(self, requested: str | None) -> str | None:
         if requested and requested.startswith("claude-headless/"):
-            return requested.split("/", 1)[1] or None
+            model = requested.split("/", 1)[1]
+            if model and not MODEL_ID.fullmatch(model):
+                raise HeadlessError(f"{model[:80]!r} isn't a valid model id", 400)
+            return model or None
         if requested and (requested in ALIASES or (requested.startswith("claude-") and requested != "claude-headless")):
+            if not MODEL_ID.fullmatch(requested):
+                raise HeadlessError(f"{requested[:80]!r} isn't a valid model id", 400)
             return None if requested == "default" else requested
         return self.settings.headless_model
 
@@ -127,34 +177,48 @@ class HeadlessBackend:
         return env
 
     async def _run_once(self, req: dict, extra_note: str = "", emit: Callable[[str], None] | None = None) -> dict:
-        exe = self.command_prefix or ([find_claude(self.settings)] if find_claude(self.settings) else None)
+        found = None if self.command_prefix else find_claude(self.settings)
+        exe = self.command_prefix or ([found] if found else None)
         if not exe:
             raise HeadlessError("claude CLI not found; install Claude Code or set COMPANION_CLAUDE_BIN", 503)
+        if is_batch(exe[0]):
+            raise HeadlessError(f"{exe[0]} is a batch file, and a request could run commands through it; set COMPANION_CLAUDE_BIN "
+                                "to claude.exe", 503)
         tool_names = [t["name"] for t in req.get("tools", [])]
-        system = (PLAIN_INSTRUCTIONS if emit else INSTRUCTIONS) + ("\n\nAgent instructions:\n" + req["system"] if req.get("system") else "")
         shape = (["--output-format", "stream-json", "--include-partial-messages", "--verbose"] if emit else
-                 ["--output-format", "json", "--json-schema", json.dumps(reply_schema(tool_names))])
-        args = [*exe, "-p", *shape, "--tools", "", "--strict-mcp-config", "--setting-sources", "",
-                "--no-session-persistence", "--system-prompt", system]
+                 ["--output-format", "json", "--json-schema", schema_arg(tool_names)])
+        args = [*exe, "-p", *shape, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"]
         model = self.model_for(req.get("model"))
         if model:
             args += ["--model", model]
         self.workdir.mkdir(parents=True, exist_ok=True)
         from companion.agents import _kill_tree  # same process-tree kill as the agent runner
 
-        proc = await asyncio.create_subprocess_exec(*args, cwd=self.workdir, env=self._env(), stdin=asyncio.subprocess.PIPE,
-                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                                                    start_new_session=sys.platform != "win32")
         prompt = (render_prompt(req) + extra_note).encode("utf-8")
+        # A file, not an argument: a system prompt can be longer than a command line may be, and other users can read
+        # command lines. It sits outside the working folder, which stays empty, and only this user can read it.
+        fd, system_file = tempfile.mkstemp(prefix="nokey-system-", suffix=".txt")
         try:
-            out, err = await asyncio.wait_for(_stream_text(proc, prompt, emit) if emit else proc.communicate(prompt),
-                                              self.settings.headless_timeout_s)
-        except asyncio.TimeoutError:
-            await _kill_tree(proc)
-            raise HeadlessError(f"claude -p took longer than {self.settings.headless_timeout_s:.0f}s", 504) from None
-        except asyncio.CancelledError:
-            await _kill_tree(proc)
-            raise
+            with os.fdopen(fd, "wb") as f:
+                f.write(render_system(req, plain=bool(emit)).encode("utf-8"))
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *args, "--system-prompt-file", system_file, cwd=self.workdir, env=self._env(), stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=sys.platform != "win32")
+            except (OSError, ValueError) as e:
+                raise HeadlessError(f"claude -p could not start: {e}", 503) from None
+            try:
+                out, err = await asyncio.wait_for(_stream_text(proc, prompt, emit) if emit else proc.communicate(prompt),
+                                                  self.settings.headless_timeout_s)
+            except asyncio.TimeoutError:
+                await _kill_tree(proc)
+                raise HeadlessError(f"claude -p took longer than {self.settings.headless_timeout_s:.0f}s", 504) from None
+            except asyncio.CancelledError:
+                await _kill_tree(proc)
+                raise
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(system_file)
         try:
             data = json.loads(out.decode("utf-8", errors="replace"))
         except ValueError:

@@ -292,8 +292,10 @@ class Runs:
         await self._record(step, "live", error=why[:500])
 
     def undo(self, step: Step) -> None:
-        """For a call that was refused before anything happened, so its retry gets the same number."""
-        step.live.count -= 1
+        """For a call that was refused before anything happened, so its retry gets the same number.
+        Not when a parallel call has taken the next number: giving one back would hand that number out twice."""
+        if step.live.count == step.n:
+            step.live.count -= 1
 
     async def next_held(self, run_id: str, wait_s: float) -> dict | None:
         deadline = time.monotonic() + wait_s

@@ -49,11 +49,11 @@ tool call stops the wait, not the job; use `cancel_execution` for that.
 
 | Tool | Does | Key inputs |
 |---|---|---|
-| `wait_for_model_request` | Claim the next model call from an agent (model `claude-session`), or `null`. Each call claims a different request. Large requests come back with `truncated: true` and part 1 | `wait_seconds` (default 45) |
-| `read_model_request` | Read another part of a large claimed request; also extends the claim | `request_id`, `part` |
+| `wait_for_model_request` | Claim the next model call from an agent (model `claude-session`), or `null`. Each call claims a different request. Large requests come back with `truncated: true` and part 1. With `after`, a request that continues that one has only its `new_messages` | `wait_seconds` (default 45), `after` (last request id answered in this chat) |
+| `read_model_request` | Read one part of a claimed request, with the number of `images` in the whole request; also extends the claim | `request_id`, `part` |
 | `extend_model_request` | Restart the claim's clock when an answer takes long | `request_id` |
 | `watch_model_requests` | Counts of unclaimed and claimed requests, with agent, tag and time left but no contents, for a coordinator starting one helper per request | `wait_seconds` |
-| `answer_model_request` | Reply to that call as the agent's model | `request_id`, `content`, `tool_calls` (`[{name, arguments}]`) |
+| `answer_model_request` | Reply to that call as the agent's model. With `next_wait_seconds`, also claims and returns the next request | `request_id`, `content`, `tool_calls` (`[{name, arguments}]`), `next_wait_seconds` (default 0) |
 | `view_request_image` | Look at an image in a claimed request | `request_id`, `number` |
 | `list_agent_runs` | Recent `nokey run` runs | `limit` |
 | `inspect_agent_run` | One run step by step, with problems found automatically | `run_id` |

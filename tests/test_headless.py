@@ -11,6 +11,8 @@ import httpx
 import openai
 import pytest
 
+from companion.headless import MAX_SCHEMA_ARG, find_claude, render_prompt, schema_arg
+
 sys.path.insert(0, str(Path(__file__).parent.parent / "examples" / "agents"))
 import trip_agent  # noqa: E402
 
@@ -57,7 +59,11 @@ async def test_openai_agent_tool_loop_on_headless(gw, headless):
     a = first["args"]
     assert a[a.index("--tools") + 1] == "" and "--strict-mcp-config" in a and a[a.index("--setting-sources") + 1] == ""
     assert "--no-session-persistence" in a and a[a.index("--output-format") + 1] == "json"
-    assert "You are a travel assistant." in a[a.index("--system-prompt") + 1]
+    assert "You are a travel assistant." in first["system"] and "road_distance_km" in first["system"]
+    assert not any("You are a travel assistant." in x for x in a)  # other users can read command lines
+    assert not Path(a[a.index("--system-prompt-file") + 1]).exists()
+    # What repeats on every step is in the system prompt, the same each time, so the prompt cache can reuse it.
+    assert len({c["system"] for c in calls(headless)}) == 1 and "<agent_tools>" not in first["prompt"]
     assert json.loads(a[a.index("--json-schema") + 1])["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"] == ["road_distance_km", "calculate"]
     assert first["env_simple"] is None and first["env_api_key"] is None and first["env_companion"] == []
     assert Path(first["cwd"]).name == "headless"
@@ -127,3 +133,66 @@ async def test_routing_by_model_and_default_backend(gw, headless):
     assert r.json()["choices"][0]["message"]["content"] == "pong" and len(calls(headless)) == 1
     backends = (await gw.get("/api/bridge/backends")).json()
     assert backends["default_backend"] == "headless" and backends["headless"]["available"]
+
+
+async def test_system_prompt_longer_than_a_command_line(gw, headless):
+    system = "é & echo hi | %PATH% \" " + "x" * 150_000
+    r = await gw.post("/v1/chat/completions", json={"model": "claude-headless", "messages": [
+        {"role": "system", "content": system}, {"role": "user", "content": "ping"}]})
+    assert r.status_code == 200 and system in calls(headless)[0]["system"]
+
+
+async def test_cli_that_cannot_start_fails_the_execution(gw, headless, tmp_path):
+    gw.app.state.headless.command_prefix = [str(tmp_path / "missing.exe")]
+    r = await gw.post("/v1/chat/completions", json={"model": "claude-headless", "messages": [{"role": "user", "content": "x"}]})
+    assert r.status_code == 503 and "could not start" in r.json()["detail"]
+    assert [e["status"] for e in (await gw.get("/api/executions")).json()] == ["failed"]
+
+
+async def test_unexpected_error_fails_the_execution(gw, headless, monkeypatch):
+    async def broken(*a):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(gw.app.state.headless, "answer", broken)
+    with pytest.raises(RuntimeError):
+        await gw.post("/v1/chat/completions", json={"model": "claude-headless", "messages": [{"role": "user", "content": "x"}]})
+    assert [e["status"] for e in (await gw.get("/api/executions")).json()] == ["failed"]
+
+
+@pytest.mark.parametrize("choice, example", [
+    (None, "a"), ("required", "a"), ("none", None), ({"type": "none"}, None),
+    ({"type": "function", "function": {"name": "b"}}, "b"), ({"type": "tool", "name": "b"}, "b"),
+])
+def test_tool_reminder_agrees_with_tool_choice(choice, example):
+    text = render_prompt({"messages": [{"role": "user", "content": "x"}], "tools": [{"name": "a"}, {"name": "b"}], "tool_choice": choice})
+    assert [n for n in "ab" if f'"name": "{n}"' in text] == ([example] if example else [])
+
+
+async def test_batch_files_are_never_run(gw, headless, tmp_path):
+    """cmd.exe would execute commands hidden in a tool name."""
+    ran = tmp_path / "ran.txt"
+    shim = tmp_path / "claude.cmd"
+    shim.write_text(f'@echo off\r\necho ran > "{ran}"\r\n')
+    gw.app.state.headless.command_prefix = None
+    gw.core.settings.claude_bin = str(shim)
+    body = {"model": "claude-headless", "messages": [{"role": "user", "content": "x"}]}
+    r = await gw.post("/v1/chat/completions", json=body)
+    assert r.status_code == 503 and "batch file" in r.json()["detail"] and not ran.exists()
+    assert not (await gw.get("/api/bridge/backends")).json()["headless"]["available"]
+
+    real = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+    real.parent.mkdir(parents=True)
+    real.touch()
+    assert find_claude(gw.core.settings) == str(real)  # what an npm install looks like
+
+
+@pytest.mark.parametrize("model", ["claude-headless/--mcp-config=x", "claude-headless/a b", "claude-x&calc"])
+async def test_model_id_cannot_be_an_option(gw, headless, model):
+    gw.core.settings.bridge_default_backend = "headless"
+    r = await gw.post("/v1/chat/completions", json={"model": model, "messages": [{"role": "user", "content": "x"}]})
+    assert r.status_code == 400 and calls(headless) == []
+
+
+def test_many_tool_names_do_not_overflow_the_command_line():
+    names = [f"tool_{i}_{'x' * 50}" for i in range(1000)]
+    assert "enum" in schema_arg(names[:3]) and len(schema_arg(names)) < MAX_SCHEMA_ARG

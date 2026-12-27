@@ -29,6 +29,8 @@ nokey crashtest python trip_agent.py
 
 <sub>A real result for the sample agent, redrawn for readability with the command, waits and long lines shortened.</sub>
 
+It runs your agent once normally and once per fault, and your tools really run each time, so use test data.
+
 Every model call goes through your machine, so you can also:
 
 | | |

@@ -13,6 +13,12 @@ recorded.
   or the `setup-token` token you configure. The gateway never calls Anthropic with your credentials.
 - Desktop detection only checks that the install folder exists; it doesn't open anything inside it.
 
+## Files
+
+- On Linux and macOS, `~/.claude-companion` is readable only by you (mode 700) and so is the token (600).
+  Folders made by an older version are corrected at the next start. On Windows, your profile folder's own
+  permissions apply.
+
 ## Network
 
 - The gateway binds to `127.0.0.1` and refuses to start on another address unless
@@ -53,6 +59,10 @@ recorded.
   folder and no saved session, so a request can't make it read files, run commands or reach your MCP
   servers. It can only produce the `{content, tool_calls}` JSON, and tool calls are checked against
   the tools your agent offered. Your agent runs those tools itself.
+- The system prompt and tool definitions reach the CLI in a temporary file that only you can read and that is
+  deleted after the call; the conversation goes in on stdin. Only the tool names and the model id are
+  command-line arguments. The gateway never starts a `.cmd` or `.bat` file, because `cmd.exe` would run
+  commands hidden in an argument. For an npm install on Windows it starts the `claude.exe` behind `claude.cmd`.
 - `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_SIMPLE` and the
   gateway's `COMPANION_*` settings are removed from its environment.
 - `COMPANION_CLAUDE_OAUTH_TOKEN` grants access to your Claude subscription. Keep it in the git-ignored

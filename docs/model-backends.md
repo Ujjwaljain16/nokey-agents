@@ -53,6 +53,10 @@ Rules of thumb:
 **Limits:** one call at a time; every answer shares one context, so they aren't independent samples;
 someone has to keep the chat open; tokens are estimated.
 
+**Token use:** an agent sends its whole history with every call. When a request continues the one the chat just
+answered, the chat gets only the new messages, and the answer to one request brings the next in the same turn.
+Start a new chat for a new agent: everything already in the chat is read again on every turn.
+
 ## Path B2: session, parallel helpers
 
 **What:** a coordinator in your chat watches the queue (`watch_model_requests`, counts only) and
@@ -84,11 +88,12 @@ covered by tests.
 
 ```
 claude -p --output-format json --tools "" --strict-mcp-config --setting-sources "" \
-  --no-session-persistence --system-prompt <wrapper + your agent's system prompt> \
+  --no-session-persistence --system-prompt-file <wrapper + your agent's system prompt + its tools> \
   --json-schema <{content, tool_calls} with your tool names> [--model <model>]
 ```
 
-- The conversation and tool definitions go in on stdin.
+- The conversation goes in on stdin. The system prompt and tool definitions stay the same between an agent's
+  steps, so they go in the system prompt, where Claude's prompt cache can reuse them.
 - The reply is forced into a JSON schema, then checked against the tools your agent offered. An
   invalid reply is retried once with the error, and fails with HTTP 502 after that.
 - The CLI runs isolated: no built-in tools, no MCP servers, no project or user settings, an empty
@@ -135,10 +140,8 @@ max 16), `COMPANION_HEADLESS_TIMEOUT_S` (default 300), `COMPANION_CLAUDE_BIN`.
 **Things to know before relying on it:**
 - **It needs a login.** This path uses Claude Code's token login (`claude setup-token`). That's an
   official command, but it is a CLI login step, unlike the session paths.
-- **Billing.** Anthropic's [authentication docs](https://code.claude.com/docs/en/authentication)
-  state that, from June 15, 2026, `claude -p` and Agent SDK usage on subscription plans draws from a
-  separate monthly credit, not your interactive limits. Check the current terms for your plan before
-  a long run.
+- **Billing.** It uses your Claude plan. How `claude -p` usage counts against a plan has changed over time, so
+  check the current terms for yours before a long run.
 - **Personal use only.** Use it for your own agents on your own machine. Don't offer your
   subscription to other people or a product through it; use an API key for that.
 - **Inside Claude Desktop sessions** the `CLAUDE_CODE_SIMPLE=1` variable makes child `claude`
@@ -148,8 +151,8 @@ max 16), `COMPANION_HEADLESS_TIMEOUT_S` (default 300), `COMPANION_CLAUDE_BIN`.
   `companion-headless-check` tells you quickly whether yours works.
 - **Tool calling is emulated.** It's reliable for normal tool use because the reply is
   schema-constrained and validated, but it isn't the API's native tool calling.
-- **Startup time:** each call starts a CLI process (a second or two) before the model runs. There's no
-  prompt caching across calls, beyond what the CLI does itself.
+- **Startup time:** each call starts a CLI process (a second or two) before the model runs. Prompt
+  caching across calls covers the system prompt and tools, not the conversation.
 
 **Verified so far:** flag parsing and the result format against Claude Code 2.1.330, the "not logged
 in" error, and isolation, retries, parallelism, routing and usage, with a stand-in CLI in the test

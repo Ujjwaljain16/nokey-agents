@@ -74,6 +74,11 @@ with `setup-token` tokens. Fall back to the session paths or an API key.
 
 Install Claude Code so `claude` is on PATH, or set `COMPANION_CLAUDE_BIN` to the executable.
 
+## `claude-headless` returns 503 "is a batch file"
+
+`claude` on your PATH is a `.cmd` or `.bat` file, and the `claude.exe` it starts wasn't found next to it. Set
+`COMPANION_CLAUDE_BIN` to the full path of `claude.exe`.
+
 ## `claude-headless` returns 502 "unusable reply twice"
 
 The CLI's reply didn't fit the `{content, tool_calls}` schema, or it named a tool you didn't offer,
