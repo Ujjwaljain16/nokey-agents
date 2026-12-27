@@ -137,6 +137,19 @@ def test_commands_from_the_command_line(agent, api, live_gateway, tmp_path, monk
     assert "unknown fault" in nokey("run", "--fault", "meteor", *agent)[0]
 
 
+def test_program_given_as_a_relative_path(api, live_gateway, tmp_path, monkeypatch):  # noqa: F811
+    """`.venv/Scripts/python.exe agent.py`, also when a replay starts it from another folder."""
+    folder = tmp_path / "project"
+    (folder / "bin").mkdir(parents=True)
+    name = "hi.cmd" if sys.platform == "win32" else "hi"
+    (folder / "bin" / name).write_text("@echo hi" if sys.platform == "win32" else "#!/bin/sh\necho hi\n")
+    (folder / "bin" / name).chmod(0o755)
+    for here in (folder, tmp_path):
+        monkeypatch.chdir(here)
+        _, child = cli.launch(live_gateway, api, [f"bin/{name}"], folder, capture=True)
+        assert child.communicate(timeout=30)[0].strip() == "hi" and child.returncode == 0
+
+
 def test_step_through_and_edit(agent, api, live_gateway, capfd, monkeypatch):  # noqa: F811
     edits = iter([{"content": "", "tool_calls": [{"name": "nope", "arguments": {}}]},
                   {"content": "", "tool_calls": [{"name": "add", "arguments": {"a": 40, "b": 2}}]}])

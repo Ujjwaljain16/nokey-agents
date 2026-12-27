@@ -281,7 +281,9 @@ def launch(s: Settings, api: Api, command: list[str], cwd: Path, capture: bool =
     """Starts an agent as a recorded run."""
     run_id = api("POST", "/api/runs", {"agent": agent_name(command), "command": command, "cwd": str(cwd), **options})["id"]
     env = agent_env(s, command, cwd, run_id)
-    exe = shutil.which(command[0], path=env.get("PATH"))
+    # A path counts from the agent's folder, and Windows can't start a relative one written with forward slashes.
+    program = str(cwd / command[0]) if Path(command[0]).name != command[0] else command[0]
+    exe = shutil.which(program, path=env.get("PATH"))
     if not exe:
         raise CliError(f"command not found: {command[0]}")
     pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "stdin": subprocess.DEVNULL, "text": True, "encoding": "utf-8",
