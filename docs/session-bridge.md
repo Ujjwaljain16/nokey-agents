@@ -60,8 +60,8 @@ duplicate request that Claude would also have to answer.
 
 ## Serve it
 
-In the Code tab run `/serve-agent` (or say "serve my agent"). Claude loops `wait_for_model_request` →
-`answer_model_request` until no request arrives. For independent, parallel answers use
+In the Code tab run `/serve-agent`. A helper loops `wait_for_model_request` → `answer_model_request` until no
+request arrives, and a new one takes over after 10 requests. For independent, parallel answers use
 `/serve-agent-parallel` instead. While the queue is empty, both run `python -m companion.bridge_wait` in
 the background and Claude sleeps until it exits, so waiting costs no model turns.
 
@@ -101,8 +101,8 @@ uv run python examples/agents/anthropic_sdk_agent.py
 
 - **Speed:** each call is one turn in the chat, typically a few seconds. With parallel helpers, a typical
   answer took 17 s and the slowest 5% over 41 s, across 870 real requests; that includes waiting for a
-  helper to start. `/serve-agent` serves one at a
-  time; `/serve-agent-parallel` answers several at once with fresh helpers. Requests are claimed, so
+  helper to start. `/serve-agent` starts a
+  helper once per 10 requests; `/serve-agent-parallel` starts one for every request. Requests are claimed, so
   no two servers answer the same one.
 - **Someone has to serve:** with no session serving, a request waits up to `COMPANION_BRIDGE_TIMEOUT_S`
   (900 s), then gets a 504.

@@ -40,22 +40,23 @@ Rules of thumb:
 
 ## Path B1: session, one at a time
 
-**What:** each model call becomes a request that Claude, in your Claude Code chat, claims with
-`wait_for_model_request` and answers with `answer_model_request`.
+**What:** each model call becomes a request. Your chat starts a `model-responder` helper, which claims requests with
+`wait_for_model_request` and answers up to 10 of them, one after another, with `answer_model_request`. Then a new
+helper takes over.
 
-**Why:** zero setup and zero extra login, and you watch every step.
+**Why:** zero setup, zero extra login, and the lowest cost to your plan.
 
 **How:**
 1. Open a Claude Code session in this repository (or one whose `.mcp.json` lists `companion`).
-2. Run `/serve-agent`, or say "serve my agent".
+2. Run `/serve-agent`. `/serve-agent 5 3` stops after 5 idle minutes and runs 3 helpers at once.
 3. Run your agent with model `claude-session`.
 
-**Limits:** one call at a time; every answer shares one context, so they aren't independent samples;
-someone has to keep the chat open; tokens are estimated.
+**Limits:** one call at a time per helper; requests answered by the same helper share its context, so they aren't
+independent samples; someone has to keep the chat open; tokens are estimated.
 
-**Token use:** an agent sends its whole history with every call. When a request continues the one the chat just
-answered, the chat gets only the new messages, and the answer to one request brings the next in the same turn.
-Start a new chat for a new agent: everything already in the chat is read again on every turn.
+**Token use:** an agent sends its whole history with every call. When a request continues the one the helper just
+answered, it gets only the new messages, and the answer to one request brings the next in the same turn.
+Start serving in a new chat: everything already in the chat is read again each time a helper finishes.
 
 ## Path B2: session, parallel helpers
 

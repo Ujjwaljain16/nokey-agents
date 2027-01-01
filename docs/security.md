@@ -76,13 +76,15 @@ tools that Claude has.
 
 | | `/serve-agent-parallel` | `/serve-agent` |
 |---|---|---|
-| Who reads the request | A `model-responder` helper | Your chat itself |
-| Tools it has | Only claim, read, extend and answer a bridge request | Everything your session has, including shell and files |
+| Who reads the request | A `model-responder` helper | The same kind of helper |
+| Tools it has | Only claim, read, extend and answer a bridge request | The same |
+| Requests per helper | One | Up to 10, so text in one could influence the answer to a later one |
 | Use it for | Any agent | Your own agents, with input you trust |
 
 - **Never give `model-responder` a shell, file, web or other MCP tool.** A malicious request could then
   use it on your machine. A test fails if the shipped helper gets any tool beyond the bridge ones.
-- With `/serve-agent`, keep Claude Code's permission prompts on, and don't use a mode that skips them.
+- If you ask a chat to answer requests itself, without a helper, it reads them with everything your session can do,
+  including shell and files. Keep Claude Code's permission prompts on then.
 - A helper can still be talked into a wrong answer. That answer only goes back to the agent that asked,
   so treat it like any model output: your agent decides what its tools may do.
 - Anyone with the gateway token can use your Claude plan, up to the

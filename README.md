@@ -137,8 +137,8 @@ If your code sets its own `base_url` or `api_key`, change those two lines instea
 
 | You want to | Use |
 |---|---|
-| Build or debug an agent and watch every call | `/serve-agent` |
-| Get independent answers, or several at once | `/serve-agent-parallel` |
+| Build or debug an agent, at the lowest cost to your plan | `/serve-agent` |
+| Get independent answers, for evaluations or agents you don't trust | `/serve-agent-parallel` |
 | Run unattended on your Claude plan | model `claude-headless`, after one `claude setup-token` |
 | Ship to other people, run CI, or go to production | **A real API key.** Your agent's code stays the same |
 | Run bulk jobs for free, offline | Ollama |
@@ -149,8 +149,8 @@ Trade-offs, billing and setup: [model backends](docs/model-backends.md).
 
 - **It uses your plan.** It stops at 1,000 requests a day, 30 a minute and 8 at once, so a looping agent
   can't burn through it. [Change the limits](docs/configuration.md#usage-limits).
-- **Requests are untrusted text.** For agents you didn't write, use `/serve-agent-parallel`: its helpers
-  can't touch your files or shell. [Why this matters](docs/security.md#serving-agents-you-dont-fully-trust).
+- **Requests are untrusted text.** For agents you didn't write, use `/serve-agent-parallel`: each
+  request gets its own helper, which can't touch your files or shell. [Why this matters](docs/security.md#serving-agents-you-dont-fully-trust).
 - **Prompts are stored on your machine** until you delete them, or for as long as you choose.
   [What is stored](docs/security.md#what-is-stored-and-for-how-long).
 - **Personal use only.** Don't share your plan or build a product on it. Check that your use fits
