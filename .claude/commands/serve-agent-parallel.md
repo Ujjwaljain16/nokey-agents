@@ -13,11 +13,12 @@ idle minutes before stopping (default 5).
 Loop:
 1. Call `watch_model_requests` with `wait_seconds` 5. It returns counts only.
 2. If `unclaimed` is above 0, start `model-responder` subagents in a single message, so they run in
-   parallel, each with the prompt "Serve one request." Start one per unclaimed request, less any helper
-   you started that hasn't claimed yet, and never more than the maximum running at once. Don't wait for
-   the whole group: each time one helper finishes, go back to step 1 and fill the free slot. A helper
-   that replies `none` found nothing to claim; that's fine.
-3. If `unclaimed` is 0 and no helper is running, run this from the repository root as a background command and end your turn:
+   parallel, each with the prompt "Serve one request." Start one per unclaimed request, never more than the
+   maximum running at once, and end your turn.
+   Each time a helper replies anything but `none`, start one in its place straight away, without calling
+   `watch_model_requests` first, and end your turn. Don't replace one that replies `none`: the queue was
+   empty. When only some helpers are left running and one of them finishes, go back to step 1 to fill all slots.
+3. When no helper is running and `unclaimed` is 0, run this from the repository root as a background command and end your turn:
 
    ```
    uv run --no-sync python -m companion.bridge_wait --idle-minutes <idle minutes>
@@ -28,4 +29,5 @@ Loop:
    which starts it again, then start the wait again.
 4. On code 0, go back to step 1. On code 3, stop.
 
-When you stop, report the numbers from `bridge_stats` for the hours you served. Keep your own messages short; this loop can run for a long time.
+When you stop, report the numbers from `bridge_stats` for the hours you served. Write nothing between tool calls: this chat is read again
+on every turn, so start this command in a new chat.
